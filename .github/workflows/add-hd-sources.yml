@@ -1,0 +1,47 @@
+name: Add verified HD sources
+on: workflow_dispatch
+permissions: {}
+concurrency: add-hd-sources
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Add missing sources and verify site search
+        env:
+          SITE: https://moomtv.990720.xyz
+          OWNER_USERNAME: ${{ secrets.USERNAME }}
+          OWNER_PASSWORD: ${{ secrets.PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          site() { curl -fsS --max-time 35 -b "$tmp/cookie" "$@"; }
+          jq -n '{username:env.OWNER_USERNAME,password:env.OWNER_PASSWORD}' |
+            curl -fsS --max-time 30 -c "$tmp/cookie" -o /dev/null \
+              -H 'Content-Type: application/json' --data-binary @- "$SITE/api/login"
+          cfg() { site "$SITE/api/admin/config" | jq -ce '.Config.SourceConfig | arrays'; }
+          add() {
+            local key="$1" name="$2" api="$3" rows
+            rows="$(cfg)"
+            if jq -e --arg api "$api" 'any(.[]; (.api|rtrimstr("/"))==($api|rtrimstr("/")) and (.disabled!=true))' <<<"$rows" >/dev/null; then
+              echo "Already enabled: $name"
+              return
+            fi
+            jq -e --arg key "$key" --arg api "$api" 'all(.[]; .key!=$key and (.api|rtrimstr("/"))!=($api|rtrimstr("/")))' <<<"$rows" >/dev/null
+            jq -n --arg key "$key" --arg name "$name" --arg api "$api" '{action:"add",$key,$name,$api}' |
+              site -H 'Content-Type: application/json' --data-binary @- "$SITE/api/admin/source" | jq -e '.ok==true'
+            echo "Added: $name"
+          }
+          add xigua_m3u8 '西瓜资源' 'https://caiji.xgzyapi.com/api.php/provide/vod/from/xiguam3u8/'
+          sleep 65
+          add wsy_ysxq '无水印资源（影视星球）' 'https://ysxq.cc/api.php/provide/vod/from/wsym3u8/'
+          sleep 65
+          cfg | jq -e '[.[]|select((.key=="xigua_m3u8" or .key=="wsy_ysxq") and (.disabled!=true))]|length==2'
+          for spec in 'xigua_m3u8:现在就出发第四季' 'wsy_ysxq:现在就出发 第4季'; do
+            site --get --data-urlencode "resourceId=${spec%%:*}" --data-urlencode "q=${spec#*:}" "$SITE/api/search/one" |
+              jq -e '[.results[]? | select((.episodes|length)>0)] | length>0'
+            echo "Search verified: ${spec%%:*}"
+          done
