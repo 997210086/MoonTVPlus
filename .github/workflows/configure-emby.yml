@@ -137,11 +137,39 @@ jobs:
             http://*|https://*) ;;
             *) play_url="$SITE$play_url" ;;
           esac
-          play_status="$(curl -sS --max-time 40 -b "$tmp/cookie" \
-            -o "$tmp/play.bin" -w '%{http_code}' \
-            -H 'Range: bytes=0-1023' "$play_url")"
-          if [ "$play_status" != "200" ] && [ "$play_status" != "206" ]; then
-            echo "Emby playback proxy verification failed with HTTP $play_status"
+          if [[ "$play_url" != *"/api/proxy-m3u8"* ]]; then
+            echo "Emby browser playback did not return an HLS proxy URL"
+            exit 1
+          fi
+
+          manifest_status="$(curl -sS --max-time 40 -b "$tmp/cookie" \
+            -o "$tmp/manifest.m3u8" -w '%{http_code}' "$play_url")"
+          if [ "$manifest_status" != "200" ] || \
+             ! head -n 1 "$tmp/manifest.m3u8" | grep -q '^#EXTM3U'; then
+            echo "Emby HLS manifest verification failed with HTTP $manifest_status"
+            cat "$tmp/manifest.m3u8"
+            exit 1
+          fi
+
+          variant_url="$(awk 'NF && $0 !~ /^#/' "$tmp/manifest.m3u8" | head -n 1)"
+          case "$variant_url" in
+            http://*|https://*) ;;
+            *) variant_url="$SITE$variant_url" ;;
+          esac
+          variant_status="$(curl -sS --max-time 40 -b "$tmp/cookie" \
+            -o "$tmp/variant.m3u8" -w '%{http_code}' "$variant_url")"
+          segment_url="$(awk 'NF && $0 !~ /^#/' "$tmp/variant.m3u8" | head -n 1)"
+          case "$segment_url" in
+            http://*|https://*) ;;
+            *) segment_url="$SITE$segment_url" ;;
+          esac
+          segment_status="$(curl -sS --max-time 40 -b "$tmp/cookie" \
+            -o "$tmp/segment.ts" -w '%{http_code}' \
+            -H 'Range: bytes=0-65535' "$segment_url")"
+          if [ "$variant_status" != "200" ] || \
+             [ -z "$segment_url" ] || \
+             { [ "$segment_status" != "200" ] && [ "$segment_status" != "206" ]; }; then
+            echo "Emby HLS stream verification failed: variant=$variant_status segment=$segment_status"
             exit 1
           fi
 
@@ -152,4 +180,11 @@ jobs:
             exit 1
           fi
 
-          echo "Emby configured: key=proemby, views=$(jq '.views | length' "$tmp/views.json"), playback_http=$play_status"
+          unauthorized_hls_status="$(curl -sS --max-time 20 -o /dev/null \
+            -w '%{http_code}' "$play_url")"
+          if [ "$unauthorized_hls_status" != "403" ]; then
+            echo "Unauthenticated Emby HLS request returned HTTP $unauthorized_hls_status"
+            exit 1
+          fi
+
+          echo "Emby configured: key=proemby, views=$(jq '.views | length' "$tmp/views.json"), hls=$manifest_status, variant=$variant_status, segment=$segment_status"
