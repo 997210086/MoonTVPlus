@@ -480,7 +480,9 @@ export class EmbyClient {
   /**
    * 获取 PlaybackInfo 以获取 MediaSourceId
    */
-  async getPlaybackInfo(itemId: string): Promise<{ MediaSourceId?: string }> {
+  async getPlaybackInfo(
+    itemId: string
+  ): Promise<{ MediaSourceId?: string; PlaySessionId?: string }> {
     await this.ensureAuthenticated();
 
     if (!this.userId) {
@@ -503,7 +505,10 @@ export class EmbyClient {
       const data = await response.json();
       const mediaSourceId = data.MediaSources?.[0]?.Id;
 
-      return { MediaSourceId: mediaSourceId };
+      return {
+        MediaSourceId: mediaSourceId,
+        PlaySessionId: data.PlaySessionId,
+      };
     } catch (error) {
       return {};
     }
@@ -564,15 +569,19 @@ export class EmbyClient {
 
     let hlsUrl = `${this.serverUrl}/Videos/${itemId}/master.m3u8`;
 
-    if (this.appendMediaSourceId) {
-      try {
-        const playbackInfo = await this.getPlaybackInfo(itemId);
-        if (playbackInfo.MediaSourceId) {
-          hlsUrl += `?MediaSourceId=${playbackInfo.MediaSourceId}`;
-        }
-      } catch {
-        // Emby can choose the source automatically when only one version exists.
+    try {
+      const playbackInfo = await this.getPlaybackInfo(itemId);
+      const params = new URLSearchParams();
+      if (this.appendMediaSourceId && playbackInfo.MediaSourceId) {
+        params.set('MediaSourceId', playbackInfo.MediaSourceId);
       }
+      if (playbackInfo.PlaySessionId) {
+        params.set('PlaySessionId', playbackInfo.PlaySessionId);
+      }
+      const query = params.toString();
+      if (query) hlsUrl += `?${query}`;
+    } catch {
+      // Emby can choose the source automatically when only one version exists.
     }
 
     return `/api/proxy-m3u8?url=${encodeURIComponent(hlsUrl)}&source=emby&proxySegments=true`;
