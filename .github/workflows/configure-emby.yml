@@ -23,7 +23,7 @@ jobs:
           OWNER_USERNAME: ${{ secrets.USERNAME }}
           OWNER_PASSWORD: ${{ secrets.PASSWORD }}
           EMBY_AUTH_TOKEN: ${{ secrets.EMBY_AUTH_TOKEN }}
-          EMBY_BASE: http://38.14.193.154:8787/laji
+          EMBY_PROXY_URL: ${{ secrets.EMBY_PROXY_URL }}
           EMBY_USER_ID: ce10bcaf8fa94b8f8ff059b7f063b9cc
         shell: bash
         run: |
@@ -43,7 +43,7 @@ jobs:
           emby_test_status="$(curl -sS --max-time 30 \
             -o "$tmp/emby-views.json" -w '%{http_code}' \
             -H "X-Emby-Token: $EMBY_AUTH_TOKEN" \
-            "$EMBY_BASE/Users/$EMBY_USER_ID/Views")"
+            "$EMBY_PROXY_URL/Users/$EMBY_USER_ID/Views")"
           if [ "$emby_test_status" != "200" ] || \
              [ "$(jq '.Items | length' "$tmp/emby-views.json")" -lt 1 ]; then
             echo "Emby token verification failed with HTTP $emby_test_status"
@@ -53,12 +53,13 @@ jobs:
 
           source_json="$(jq -cn \
             --arg token "$EMBY_AUTH_TOKEN" \
+            --arg proxyUrl "$EMBY_PROXY_URL" \
             --arg userId "$EMBY_USER_ID" \
             '{
             key:"proemby",
             name:"商业 Emby",
             enabled:true,
-            ServerURL:"http://38.14.193.154:8787/laji",
+            ServerURL:$proxyUrl,
             AuthToken:$token,
             UserId:$userId,
             Libraries:[],

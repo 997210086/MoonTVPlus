@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
+import { canUseEmbyProxy } from '@/lib/emby-proxy';
 import { validateProxyUrlServerSide } from '@/lib/server/ssrf';
 
 export const runtime = 'nodejs';
@@ -23,7 +24,7 @@ export async function GET(request: NextRequest) {
 
     // Token 鉴权：如果环境变量设置了 token，则必须验证
     const envToken = process.env.NEXT_PUBLIC_PROXY_M3U8_TOKEN;
-    if (envToken && envToken.trim() !== '') {
+    if (source !== 'emby' && envToken && envToken.trim() !== '') {
       if (!token || token !== envToken) {
         return NextResponse.json(
           { error: '无效的访问令牌' },
@@ -37,6 +38,10 @@ export async function GET(request: NextRequest) {
         { error: '缺少必要参数: url' },
         { status: 400 }
       );
+    }
+
+    if (source === 'emby' && !(await canUseEmbyProxy(request, m3u8Url))) {
+      return NextResponse.json({ error: '无权限访问 Emby' }, { status: 403 });
     }
 
     const DIRECT_PLAY_SOURCE = 'directplay';

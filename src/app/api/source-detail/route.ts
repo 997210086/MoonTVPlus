@@ -293,7 +293,7 @@ export async function GET(request: NextRequest) {
           year: item.ProductionYear?.toString() || '',
           douban_id: 0,
           desc: item.Overview || '',
-          episodes: [await client.getStreamUrl(item.Id)],
+          episodes: [await client.getBrowserStreamUrl(item.Id)],
           episodes_titles: [item.Name],
           subtitles: subtitles.length > 0 ? [subtitles] : [],
           proxyMode: false,
@@ -333,7 +333,7 @@ export async function GET(request: NextRequest) {
           douban_id: 0,
           desc: item.Overview || '',
           episodes: await Promise.all(
-            allEpisodes.map((ep) => client.getStreamUrl(ep.Id))
+            allEpisodes.map((ep) => client.getBrowserStreamUrl(ep.Id))
           ),
           episodes_titles: allEpisodes.map((ep) => {
             const seasonNum = ep.ParentIndexNumber || 1;

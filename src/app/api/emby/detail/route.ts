@@ -49,7 +49,7 @@ export async function GET(request: NextRequest) {
             episode: ep.IndexNumber || 0,
             season: ep.ParentIndexNumber || 1,
             overview: ep.Overview || '',
-            playUrl: await client.getStreamUrl(ep.Id),
+            playUrl: await client.getBrowserStreamUrl(ep.Id),
           }))
       );
     }
@@ -64,7 +64,7 @@ export async function GET(request: NextRequest) {
         poster: client.getImageUrl(item.Id, 'Primary', undefined, proxyToken || undefined),
         year: item.ProductionYear?.toString() || '',
         rating: item.CommunityRating || 0,
-        playUrl: item.Type === 'Movie' ? await client.getStreamUrl(item.Id) : undefined,
+        playUrl: item.Type === 'Movie' ? await client.getBrowserStreamUrl(item.Id) : undefined,
       },
       episodes: item.Type === 'Series' ? episodes : [],
     });

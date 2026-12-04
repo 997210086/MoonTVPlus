@@ -559,6 +559,25 @@ export class EmbyClient {
     return url;
   }
 
+  async getBrowserStreamUrl(itemId: string): Promise<string> {
+    await this.ensureAuthenticated();
+
+    let hlsUrl = `${this.serverUrl}/Videos/${itemId}/master.m3u8`;
+
+    if (this.appendMediaSourceId) {
+      try {
+        const playbackInfo = await this.getPlaybackInfo(itemId);
+        if (playbackInfo.MediaSourceId) {
+          hlsUrl += `?MediaSourceId=${playbackInfo.MediaSourceId}`;
+        }
+      } catch {
+        // Emby can choose the source automatically when only one version exists.
+      }
+    }
+
+    return `/api/proxy-m3u8?url=${encodeURIComponent(hlsUrl)}&source=emby&proxySegments=true`;
+  }
+
   private normalizeSubtitleFormat(codec?: string, deliveryUrl?: string): string {
     const normalizedCodec = codec?.trim().toLowerCase();
 

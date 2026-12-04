@@ -1,14 +1,15 @@
 /* eslint-disable no-console,@typescript-eslint/no-explicit-any */
 
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
+import { canUseEmbyProxy } from '@/lib/emby-proxy';
 import { validateProxyUrlServerSide } from '@/lib/server/ssrf';
 import { buildProxyStreamHeaders } from '@/lib/server/proxy-headers';
 
 export const runtime = 'nodejs';
 
-export async function GET(request: Request) {
+export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const url = searchParams.get('url');
   const source = searchParams.get('source');
@@ -25,7 +26,11 @@ export async function GET(request: Request) {
   const DIRECT_PLAY_SOURCE = 'directplay';
 
   // 直链播放模式：跳过源站配置检查，直接代理
-  if (source !== DIRECT_PLAY_SOURCE) {
+  if (source === 'emby') {
+    if (!(await canUseEmbyProxy(request, url))) {
+      return NextResponse.json({ error: '无权限访问 Emby' }, { status: 403 });
+    }
+  } else if (source !== DIRECT_PLAY_SOURCE) {
     // 检查该视频源是否启用了代理模式
     const config = await getConfig();
     const videoSource = config.SourceConfig?.find((s: any) => s.key === source);
