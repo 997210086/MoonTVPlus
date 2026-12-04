@@ -3,7 +3,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
-import { canUseEmbyProxy } from '@/lib/emby-proxy';
+import {
+  canUseEmbyProxy,
+  getEmbyProxyHeaders,
+} from '@/lib/emby-proxy';
 import { validateProxyUrlServerSide } from '@/lib/server/ssrf';
 import { buildProxyStreamHeaders } from '@/lib/server/proxy-headers';
 
@@ -56,12 +59,14 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Proxy request to local or invalid network is forbidden' }, { status: 403 });
     }
 
-    response = await fetch(decodedUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': decodedUrl,
-      },
-    });
+    const requestHeaders: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'Referer': decodedUrl,
+    };
+    if (source === 'emby') {
+      Object.assign(requestHeaders, await getEmbyProxyHeaders(decodedUrl));
+    }
+    response = await fetch(decodedUrl, { headers: requestHeaders });
     if (!response.ok) {
       return NextResponse.json({ error: 'Failed to fetch segment' }, { status: 500 });
     }

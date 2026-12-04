@@ -47,3 +47,24 @@ export async function canUseEmbyProxy(
       isWithinBaseUrl(targetUrl, source.ServerURL)
   );
 }
+
+export async function getEmbyProxyHeaders(
+  targetUrlValue: string
+): Promise<Record<string, string>> {
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(targetUrlValue);
+  } catch {
+    return {};
+  }
+
+  const config = await getConfig();
+  const source = (config.EmbyConfig?.Sources || []).find(
+    (item) =>
+      item.enabled &&
+      item.ServerURL &&
+      isWithinBaseUrl(targetUrl, item.ServerURL)
+  );
+  const token = source?.ApiKey || source?.AuthToken;
+  return token ? { 'X-Emby-Token': token } : {};
+}
