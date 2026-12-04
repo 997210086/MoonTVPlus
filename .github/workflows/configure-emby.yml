@@ -171,6 +171,8 @@ jobs:
              [ -z "$segment_url" ] || \
              { [ "$segment_status" != "200" ] && [ "$segment_status" != "206" ]; }; then
             echo "Emby HLS stream verification failed: variant=$variant_status segment=$segment_status"
+            head -c 300 "$tmp/segment.ts"
+            echo
             exit 1
           fi
 
