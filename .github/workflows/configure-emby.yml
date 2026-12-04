@@ -144,21 +144,22 @@ jobs:
 
           manifest_status="$(curl -sS --max-time 40 -b "$tmp/cookie" \
             -o "$tmp/manifest.m3u8" -w '%{http_code}' "$play_url")"
+          manifest_first_line="$(sed -n '1p' "$tmp/manifest.m3u8")"
           if [ "$manifest_status" != "200" ] || \
-             ! head -n 1 "$tmp/manifest.m3u8" | grep -q '^#EXTM3U'; then
+             [[ "$manifest_first_line" != '#EXTM3U'* ]]; then
             echo "Emby HLS manifest verification failed with HTTP $manifest_status"
             cat "$tmp/manifest.m3u8"
             exit 1
           fi
 
-          variant_url="$(awk 'NF && $0 !~ /^#/' "$tmp/manifest.m3u8" | head -n 1)"
+          variant_url="$(awk 'NF && $0 !~ /^#/ { print; exit }' "$tmp/manifest.m3u8")"
           case "$variant_url" in
             http://*|https://*) ;;
             *) variant_url="$SITE$variant_url" ;;
           esac
           variant_status="$(curl -sS --max-time 40 -b "$tmp/cookie" \
             -o "$tmp/variant.m3u8" -w '%{http_code}' "$variant_url")"
-          segment_url="$(awk 'NF && $0 !~ /^#/' "$tmp/variant.m3u8" | head -n 1)"
+          segment_url="$(awk 'NF && $0 !~ /^#/ { print; exit }' "$tmp/variant.m3u8")"
           case "$segment_url" in
             http://*|https://*) ;;
             *) segment_url="$SITE$segment_url" ;;
