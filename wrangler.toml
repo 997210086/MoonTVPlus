@@ -40,3 +40,5 @@ NODE_ENV = "production"
 BUILD_TARGET = "cloudflare"
 # cron 路由等任务真正结束再返回（CF 上不需要 Vercel 那套"先返回 202 再后台跑"）
 CRON_WAIT_FOR_COMPLETION = "true"
+# Emby 只允许这些站点账号访问；逗号分隔，空值表示沿用用户组权限。
+EMBY_ALLOWED_USERS = "admin,yehanyun"

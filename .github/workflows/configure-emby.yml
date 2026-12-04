@@ -1,0 +1,150 @@
+name: Configure Emby
+
+on:
+  push:
+    paths:
+      - .github/workflows/configure-emby.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: configure-emby
+  cancel-in-progress: true
+
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Configure and verify Emby
+        env:
+          SITE: https://moomtv.990720.xyz
+          OWNER_USERNAME: ${{ secrets.USERNAME }}
+          OWNER_PASSWORD: ${{ secrets.PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          jq -n \
+            --arg username "$OWNER_USERNAME" \
+            --arg password "$OWNER_PASSWORD" \
+            '{username:$username,password:$password}' |
+            curl -fsS --max-time 30 -c "$tmp/cookie" -o "$tmp/login.json" \
+              -H 'Content-Type: application/json' \
+              --data-binary @- "$SITE/api/login"
+
+          source_json="$(jq -cn '{
+            key:"proemby",
+            name:"商业 Emby",
+            enabled:true,
+            ServerURL:"http://38.14.193.154:8787/laji",
+            Username:"yehanyun",
+            Password:"",
+            UserId:"ce10bcaf8fa94b8f8ff059b7f063b9cc",
+            Libraries:[],
+            isDefault:true,
+            removeEmbyPrefix:true,
+            appendMediaSourceId:true,
+            transcodeMp4:false,
+            proxyPlay:true
+          }')"
+
+          test_status="$(jq -cn --argjson source "$source_json" \
+            '$source + {action:"test"}' |
+            curl -sS --max-time 30 -b "$tmp/cookie" \
+              -o "$tmp/test.json" -w '%{http_code}' \
+              -H 'Content-Type: application/json' \
+              --data-binary @- "$SITE/api/admin/emby")"
+          if [ "$test_status" != "200" ] || [ "$(jq -r '.success' "$tmp/test.json")" != "true" ]; then
+            echo "Emby connection test failed with HTTP $test_status"
+            cat "$tmp/test.json"
+            exit 1
+          fi
+
+          curl -fsS --max-time 30 -b "$tmp/cookie" \
+            -o "$tmp/config.json" "$SITE/api/admin/config"
+          jq --argjson source "$source_json" \
+            '.Config
+             | .EmbyConfig = ((.EmbyConfig // {}) + {
+                 Sources: (
+                   ((.EmbyConfig.Sources // []) | map(select(.key != "proemby")))
+                   + [$source]
+                 )
+               })' \
+            "$tmp/config.json" > "$tmp/new-config.json"
+
+          save_status="$(curl -sS --max-time 30 -b "$tmp/cookie" \
+            -o "$tmp/save.json" -w '%{http_code}' \
+            -H 'Content-Type: application/json' \
+            --data-binary @"$tmp/new-config.json" "$SITE/api/admin/config")"
+          if [ "$save_status" != "200" ] || [ "$(jq -r '.success' "$tmp/save.json")" != "true" ]; then
+            echo "Saving Emby config failed with HTTP $save_status"
+            cat "$tmp/save.json"
+            exit 1
+          fi
+
+          sleep 65
+          source_status="$(curl -sS --max-time 30 -b "$tmp/cookie" \
+            -o "$tmp/sources.json" -w '%{http_code}' "$SITE/api/emby/sources")"
+          if [ "$source_status" != "200" ] || \
+             ! jq -e '.sources | any(.key == "proemby")' "$tmp/sources.json" >/dev/null; then
+            echo "Emby source verification failed with HTTP $source_status"
+            cat "$tmp/sources.json"
+            exit 1
+          fi
+
+          views_status="$(curl -sS --max-time 30 -b "$tmp/cookie" \
+            -o "$tmp/views.json" -w '%{http_code}' \
+            "$SITE/api/emby/views?embyKey=proemby")"
+          if [ "$views_status" != "200" ] || [ "$(jq '.views | length' "$tmp/views.json")" -lt 1 ]; then
+            echo "Emby views verification failed with HTTP $views_status"
+            cat "$tmp/views.json"
+            exit 1
+          fi
+
+          curl -fsS --max-time 30 -b "$tmp/cookie" \
+            -o "$tmp/list.json" \
+            "$SITE/api/emby/list?page=1&pageSize=1&embyKey=proemby"
+          item_id="$(jq -r '.list[0].id // empty' "$tmp/list.json")"
+          if [ -z "$item_id" ]; then
+            echo "Emby list is empty"
+            cat "$tmp/list.json"
+            exit 1
+          fi
+
+          detail_status="$(curl -sS --max-time 30 -b "$tmp/cookie" \
+            -o "$tmp/detail.json" -w '%{http_code}' --get \
+            --data-urlencode "id=$item_id" \
+            --data-urlencode "embyKey=proemby" \
+            "$SITE/api/emby/detail")"
+          play_url="$(jq -r '.item.playUrl // empty' "$tmp/detail.json")"
+          if [ "$detail_status" != "200" ] || [ -z "$play_url" ]; then
+            echo "Emby detail verification failed with HTTP $detail_status"
+            cat "$tmp/detail.json"
+            exit 1
+          fi
+
+          case "$play_url" in
+            http://*|https://*) ;;
+            *) play_url="$SITE$play_url" ;;
+          esac
+          play_status="$(curl -sS --max-time 40 -b "$tmp/cookie" \
+            -o "$tmp/play.bin" -w '%{http_code}' \
+            -H 'Range: bytes=0-1023' "$play_url")"
+          if [ "$play_status" != "200" ] && [ "$play_status" != "206" ]; then
+            echo "Emby playback proxy verification failed with HTTP $play_status"
+            exit 1
+          fi
+
+          unauthorized_status="$(curl -sS --max-time 20 -o /dev/null \
+            -w '%{http_code}' "$SITE/api/emby/sources")"
+          if [ "$unauthorized_status" != "401" ]; then
+            echo "Unauthenticated Emby request returned HTTP $unauthorized_status"
+            exit 1
+          fi
+
+          echo "Emby configured: key=proemby, views=$(jq '.views | length' "$tmp/views.json"), playback_http=$play_status"

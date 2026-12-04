@@ -11,6 +11,13 @@ import {
 
 export type FeatureAccessMap = Record<FeaturePermissionKey, boolean>;
 
+const EMBY_ALLOWED_USERS = new Set(
+  (process.env.EMBY_ALLOWED_USERS || '')
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean)
+);
+
 export function createEmptyFeatureAccessMap(): FeatureAccessMap {
   return ALL_FEATURE_PERMISSION_KEYS.reduce((acc, key) => {
     acc[key] = false;
@@ -29,7 +36,24 @@ function isPrivilegedRole(role?: string) {
   return role === 'owner' || role === 'admin';
 }
 
-async function getUserFeatureAccessMap(username: string): Promise<FeatureAccessMap> {
+function applyConfiguredRestrictions(
+  username: string,
+  accessMap: FeatureAccessMap
+): FeatureAccessMap {
+  if (EMBY_ALLOWED_USERS.size === 0) {
+    return accessMap;
+  }
+
+  return {
+    ...accessMap,
+    emby:
+      accessMap.emby && EMBY_ALLOWED_USERS.has(username.trim().toLowerCase()),
+  };
+}
+
+async function resolveUserFeatureAccessMap(
+  username: string
+): Promise<FeatureAccessMap> {
   const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
   if (storageType === 'localstorage') {
     return createFullFeatureAccessMap();
@@ -67,15 +91,26 @@ async function getUserFeatureAccessMap(username: string): Promise<FeatureAccessM
   }, {} as FeatureAccessMap);
 }
 
-export async function getUserFeatureAccess(username?: string | null): Promise<FeatureAccessMap> {
+async function getUserFeatureAccessMap(
+  username: string
+): Promise<FeatureAccessMap> {
+  const accessMap = await resolveUserFeatureAccessMap(username);
+  return applyConfiguredRestrictions(username, accessMap);
+}
+
+export async function getUserFeatureAccess(
+  username?: string | null
+): Promise<FeatureAccessMap> {
   if (!username) return createEmptyFeatureAccessMap();
   try {
     return await getUserFeatureAccessMap(username);
   } catch (error) {
     console.error('[Permissions] Failed to load feature access:', error);
-    return username === process.env.USERNAME
-      ? createFullFeatureAccessMap()
-      : createEmptyFeatureAccessMap();
+    const accessMap =
+      username === process.env.USERNAME
+        ? createFullFeatureAccessMap()
+        : createEmptyFeatureAccessMap();
+    return applyConfiguredRestrictions(username, accessMap);
   }
 }
 
