@@ -31,50 +31,36 @@ class WatchRoomSocketManager {
     }
 
     if (this.socket) {
-      this.connectionPromise = new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          this.connectionPromise = null;
-          reject(new Error('Socket connection timeout'));
-        }, 10000);
-
-        this.socket!.once('connect', () => {
-          clearTimeout(timeout);
-          this.connectionPromise = null;
-          resolve(this.socket!);
-        });
-
-        this.socket!.once('connect_error', (error) => {
-          clearTimeout(timeout);
-          this.connectionPromise = null;
-          reject(error);
-        });
-
-        if (!this.socket!.connected) {
-          this.socket!.connect();
-        }
+      const pending = this.waitForConnection();
+      this.connectionPromise = pending.finally(() => {
+        this.connectionPromise = null;
       });
-
       return this.connectionPromise;
     }
 
     this.config = config;
 
     const socketOptions = {
-      transports: ['websocket', 'polling'] as ('websocket' | 'polling')[],
+      // 内部观影室只实现 WebSocket；声明 polling 会在弱网下多走一次无效回退。
+      transports: (config.serverType === 'internal' ? ['websocket'] : ['websocket', 'polling']) as (
+        | 'websocket'
+        | 'polling'
+      )[],
       reconnection: true,
       reconnectionDelay: 1000,
-      reconnectionDelayMax: 5000,
-      reconnectionAttempts: 5,
+      reconnectionDelayMax: 10000,
+      reconnectionAttempts: 20,
+      randomizationFactor: 0.3,
+      timeout: 20000,
     };
 
     if (config.serverType === 'internal') {
-      // 内部服务器 - 连接到同一个域名的Socket.IO服务器
+      // 内部服务器连接到同一域名下的 Socket.IO 服务。
       this.socket = io({
         ...socketOptions,
-        path: '/socket.io', // 使用服务器配置的path
+        path: '/socket.io',
       });
     } else {
-      // 外部服务器
       if (!config.externalServerUrl) {
         throw new Error('External server URL is required');
       }
@@ -83,7 +69,7 @@ class WatchRoomSocketManager {
         ...socketOptions,
         auth: {
           token: config.externalServerAuth,
-          // 多应用隔离 ID，仅在配置时携带（未配置兼容旧版外部服务器）
+          // 未配置多应用隔离 ID 时保持旧外部服务的兼容行为。
           ...(config.externalAppId ? { appId: config.externalAppId } : {}),
         },
         extraHeaders: config.externalServerAuth
@@ -94,44 +80,52 @@ class WatchRoomSocketManager {
       });
     }
 
-    // 设置事件监听（包括 heartbeat:pong）
     this.setupEventListeners();
-
-    // 开始心跳
     this.startHeartbeat();
-
-    // 启动心跳超时检查
     this.startHeartbeatTimeoutCheck();
-
-    // 设置浏览器可见性监听
     this.setupVisibilityListener();
 
-    this.connectionPromise = new Promise((resolve, reject) => {
-      if (!this.socket) {
-        this.connectionPromise = null;
-        reject(new Error('Socket not initialized'));
-        return;
-      }
-
-      // 使用 once 而不是 on，避免重复注册
-      this.socket.once('connect', () => {
-        // eslint-disable-next-line no-console
-        console.log('[WatchRoom] Connected to server');
-        this.connectionPromise = null;
-        if (this.socket) {
-          resolve(this.socket);
-        }
-      });
-
-      this.socket.once('connect_error', (error) => {
-        // eslint-disable-next-line no-console
-        console.error('[WatchRoom] Connection error:', error);
-        this.connectionPromise = null;
-        reject(error);
-      });
+    const pending = this.waitForConnection();
+    this.connectionPromise = pending.finally(() => {
+      this.connectionPromise = null;
     });
-
     return this.connectionPromise;
+  }
+
+  private async waitForConnection(timeoutMs = 20000): Promise<WatchRoomSocket> {
+    const socket = this.socket;
+    if (!socket) {
+      throw new Error('Socket not initialized');
+    }
+    if (socket.connected) {
+      return socket;
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeout: NodeJS.Timeout;
+
+      const handleConnect = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        socket.off('connect', handleConnect);
+        resolve(socket);
+      };
+
+      timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        socket.off('connect', handleConnect);
+        // 超时后 Socket.IO 仍会继续自动重连，不能因为这个 Promise 失败就销毁连接。
+        reject(new Error('Socket connection timeout'));
+      }, timeoutMs);
+
+      socket.once('connect', handleConnect);
+      if (!socket.connected) {
+        socket.connect();
+      }
+    });
   }
 
   disconnect() {
@@ -145,11 +139,10 @@ class WatchRoomSocketManager {
       this.heartbeatTimeoutCheck = null;
     }
 
-    // 移除浏览器可见性监听
     this.removeVisibilityListener();
 
     if (this.socket) {
-      // 移除所有事件监听器
+      // 只移除管理器自身注册的监听器，其他模块的监听器由它们自行清理。
       this.socket.off('connect');
       this.socket.off('disconnect');
       this.socket.off('error');
@@ -179,7 +172,6 @@ class WatchRoomSocketManager {
     this.socket.on('connect', () => {
       // eslint-disable-next-line no-console
       console.log('[WatchRoom] Socket connected');
-      // 重置心跳响应时间
       this.lastHeartbeatResponse = Date.now();
     });
 
@@ -193,27 +185,22 @@ class WatchRoomSocketManager {
       console.error('[WatchRoom] Socket error:', error);
     });
 
-    // 监听心跳响应
-    this.socket.on('heartbeat:pong', (_data: { timestamp: number }) => {
+    this.socket.on('heartbeat:pong', () => {
       this.lastHeartbeatResponse = Date.now();
     });
 
-    // 监听重连尝试
     this.socket.io.on('reconnect_attempt', (attemptNumber) => {
       // eslint-disable-next-line no-console
       console.log('[WatchRoom] Reconnect attempt:', attemptNumber);
     });
 
-    // 监听重连成功
     this.socket.io.on('reconnect', (attemptNumber) => {
       // eslint-disable-next-line no-console
       console.log('[WatchRoom] Reconnected after', attemptNumber, 'attempts');
-      // 重置心跳响应时间
       this.lastHeartbeatResponse = Date.now();
       this.reconnectSuccessCallback?.();
     });
 
-    // 监听重连失败
     this.socket.io.on('reconnect_failed', () => {
       // eslint-disable-next-line no-console
       console.error('[WatchRoom] Reconnect failed after all attempts');
@@ -230,16 +217,14 @@ class WatchRoomSocketManager {
       if (this.socket?.connected) {
         this.socket.emit('heartbeat');
       }
-    }, 5000); // 每5秒发送一次心跳
+    }, 5000);
   }
 
-  // 启动心跳超时检查
   private startHeartbeatTimeoutCheck() {
     if (this.heartbeatTimeoutCheck) {
       clearInterval(this.heartbeatTimeoutCheck);
     }
 
-    // 每3秒检查一次心跳超时
     this.heartbeatTimeoutCheck = setInterval(() => {
       if (!this.socket?.connected) {
         return;
@@ -248,24 +233,22 @@ class WatchRoomSocketManager {
       const now = Date.now();
       const timeSinceLastResponse = now - this.lastHeartbeatResponse;
 
-      // 如果超过15秒没有收到心跳响应，认为连接可能有问题
       if (timeSinceLastResponse > 15000) {
         // eslint-disable-next-line no-console
-        console.warn('[WatchRoom] Heartbeat timeout detected, last response was', timeSinceLastResponse, 'ms ago');
+        console.warn(
+          '[WatchRoom] Heartbeat timeout detected, last response was',
+          timeSinceLastResponse,
+          'ms ago'
+        );
 
-        // 不要强制断开连接，让 Socket.IO 的自动重连机制处理
-        // Socket.IO 会自动检测连接问题并尝试重连
-        // 只记录警告，不主动断开
-        // eslint-disable-next-line no-console
-        console.warn('[WatchRoom] Waiting for Socket.IO auto-reconnect mechanism');
-
-        // 重置心跳响应时间，避免重复触发警告
-        this.lastHeartbeatResponse = Date.now();
+        // 弱网下 WebSocket 可能变成半开连接，主动重建以触发自动重连。
+        this.lastHeartbeatResponse = now;
+        this.socket.disconnect();
+        this.socket.connect();
       }
     }, 3000);
   }
 
-  // 设置浏览器可见性监听
   private setupVisibilityListener() {
     if (typeof document === 'undefined') return;
 
@@ -274,7 +257,6 @@ class WatchRoomSocketManager {
         // eslint-disable-next-line no-console
         console.log('[WatchRoom] Page became visible, checking connection...');
 
-        // 页面可见时检查连接状态
         if (this.socket && !this.socket.connected) {
           // eslint-disable-next-line no-console
           console.log('[WatchRoom] Socket disconnected, attempting to reconnect...');
@@ -286,7 +268,6 @@ class WatchRoomSocketManager {
     document.addEventListener('visibilitychange', this.visibilityChangeHandler);
   }
 
-  // 移除浏览器可见性监听
   private removeVisibilityListener() {
     if (typeof document === 'undefined' || !this.visibilityChangeHandler) return;
 
@@ -294,17 +275,14 @@ class WatchRoomSocketManager {
     this.visibilityChangeHandler = null;
   }
 
-  // 设置重连失败回调
   setReconnectFailedCallback(callback: () => void) {
     this.reconnectFailedCallback = callback;
   }
 
-  // 设置重连成功回调
   setReconnectSuccessCallback(callback: () => void) {
     this.reconnectSuccessCallback = callback;
   }
 
-  // 手动重连
   async reconnect(): Promise<boolean> {
     if (!this.config) {
       console.error('[WatchRoom] No config available for reconnection');
@@ -315,29 +293,27 @@ class WatchRoomSocketManager {
       // eslint-disable-next-line no-console
       console.log('[WatchRoom] Manual reconnection initiated...');
 
-      // 如果socket存在且未连接，尝试重新连接
       if (this.socket && !this.socket.connected) {
+        const socket = this.socket;
         this.socket.connect();
 
-        // 等待连接结果
         return new Promise((resolve) => {
-          const timeout = setTimeout(() => {
-            resolve(false);
-          }, 5000); // 5秒超时
+          let settled = false;
+          const handleConnect = () => finish(true);
+          const timeout = setTimeout(() => finish(false), 10000);
 
-          this.socket!.once('connect', () => {
+          function finish(connected: boolean) {
+            if (settled) return;
+            settled = true;
             clearTimeout(timeout);
-            resolve(true);
-          });
+            socket.off('connect', handleConnect);
+            resolve(connected);
+          }
 
-          this.socket!.once('connect_error', () => {
-            clearTimeout(timeout);
-            resolve(false);
-          });
+          socket.once('connect', handleConnect);
         });
       }
 
-      // 如果socket不存在，重新创建连接
       await this.connect(this.config);
       return true;
     } catch (error) {

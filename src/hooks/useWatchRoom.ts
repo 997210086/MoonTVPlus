@@ -32,6 +32,11 @@ export function useWatchRoom(
   const [isOwner, setIsOwner] = useState(false);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const rejoinInFlightRef = useRef(false);
+  const onRoomDeletedRef = useRef(onRoomDeleted);
+  const onStateClearedRef = useRef(onStateCleared);
+
+  onRoomDeletedRef.current = onRoomDeleted;
+  onStateClearedRef.current = onStateCleared;
 
   // 重新加入房间（自动重连）
   const rejoinRoom = useCallback(async (info: StoredRoomInfo) => {
@@ -410,84 +415,46 @@ export function useWatchRoom(
     sock.emit('state:clear');
   }, [isOwner]);
 
-  // 设置事件监听
+  // 设置事件监听。处理函数必须保持稳定，否则播放进度更新会让监听器反复解绑。
   useEffect(() => {
     if (!socket) return;
 
-    // 房间事件
-    socket.on('room:joined', (data) => {
+    const handleRoomJoined = (data: { room: Room; members: Member[] }) => {
       setCurrentRoom(data.room);
       setMembers(data.members);
-    });
+      setIsOwner(data.room.ownerId === socket.id);
+    };
 
-    socket.on('room:member-joined', (member) => {
+    const handleMemberJoined = (member: Member) => {
       setMembers((prev) => {
         const next = prev.filter((existing) => existing.id !== member.id);
         next.push(member);
         return next;
       });
-    });
+    };
 
-    socket.on('room:member-left', (userId) => {
-      setMembers((prev) => prev.filter((m) => m.id !== userId));
-    });
+    const handleMemberLeft = (userId: string) => {
+      setMembers((prev) => prev.filter((member) => member.id !== userId));
+    };
 
-    socket.on('room:deleted', (data?: { reason?: string }) => {
+    const handleRoomDeleted = (data?: { reason?: string }) => {
       console.log('[WatchRoom] Room deleted:', data);
-
-      // 调用回调显示Toast
-      onRoomDeleted?.(data);
-
+      onRoomDeletedRef.current?.(data);
       setCurrentRoom(null);
       setMembers([]);
       setChatMessages([]);
       clearStoredRoomInfo();
-    });
-
-    // 播放事件
-    socket.on('play:update', (state) => {
-      if (currentRoom) {
-        setCurrentRoom((prev) => (prev ? { ...prev, currentState: state } : null));
-      }
-    });
-
-    // 视频切换事件（换集、换源）
-    socket.on('play:change', (state) => {
-      if (currentRoom) {
-        setCurrentRoom((prev) => (prev ? { ...prev, currentState: state } : null));
-      }
-    });
-
-    // 直播频道切换事件
-    socket.on('live:change', (state) => {
-      if (currentRoom) {
-        setCurrentRoom((prev) => (prev ? { ...prev, currentState: state } : null));
-      }
-    });
-
-    // 屏幕共享事件
-    socket.on('screen:start', (state) => {
-      if (currentRoom) {
-        setCurrentRoom((prev) => (prev ? { ...prev, currentState: state } : null));
-      }
-    });
-
-    socket.on('screen:stop', () => {
-      if (currentRoom) {
-        setCurrentRoom((prev) => (prev ? { ...prev, currentState: null } : null));
-      }
-    });
-
-    const handleMusicState = (state: MusicSyncState) => {
-      if (currentRoom) {
-        setCurrentRoom((prev) => (prev ? { ...prev, currentState: state } : null));
-      }
     };
 
-    socket.on('music:change', handleMusicState);
-    socket.on('music:update', handleMusicState);
-    socket.on('music:queue', handleMusicState);
-    socket.on('music:play', (state) => {
+    const handleStateChange = (state: Room['currentState']) => {
+      setCurrentRoom((prev) => (prev ? { ...prev, currentState: state } : null));
+    };
+
+    const handleScreenStop = () => handleStateChange(null);
+
+    const handleMusicState = (state: MusicSyncState) => handleStateChange(state);
+
+    const handleMusicPlay = (state: MusicSyncState) => {
       setCurrentRoom((prev) => {
         if (!prev || prev.currentState?.type !== 'music') return prev;
         return {
@@ -495,8 +462,9 @@ export function useWatchRoom(
           currentState: { ...prev.currentState, ...state, isPlaying: true },
         };
       });
-    });
-    socket.on('music:pause', (state) => {
+    };
+
+    const handleMusicPause = (state: MusicSyncState) => {
       setCurrentRoom((prev) => {
         if (!prev || prev.currentState?.type !== 'music') return prev;
         return {
@@ -504,8 +472,9 @@ export function useWatchRoom(
           currentState: { ...prev.currentState, ...state, isPlaying: false },
         };
       });
-    });
-    socket.on('music:seek', (state) => {
+    };
+
+    const handleMusicSeek = (state: MusicSyncState) => {
       setCurrentRoom((prev) => {
         if (!prev || prev.currentState?.type !== 'music') return prev;
         return {
@@ -513,59 +482,72 @@ export function useWatchRoom(
           currentState: { ...prev.currentState, ...state },
         };
       });
-    });
+    };
 
-    // 聊天事件
-    socket.on('chat:message', (message) => {
+    const handleChatMessage = (message: ChatMessage) => {
       setChatMessages((prev) => [...prev, message]);
-    });
+    };
 
-    // 状态清除事件（房主心跳超时）
-    socket.on('state:cleared', () => {
+    const handleStateCleared = () => {
       console.log('[WatchRoom] Room state cleared by server (owner inactive)');
+      handleStateChange(null);
+      onStateClearedRef.current?.();
+    };
 
-      // 清除当前房间的播放/直播状态
-      setCurrentRoom((prev) => (prev ? { ...prev, currentState: null } : null));
-
-      // 调用回调显示Toast
-      onStateCleared?.();
-    });
-
-    // 连接状态
-    socket.on('connect', () => {
+    const handleConnect = () => {
       setIsConnected(true);
       const storedInfo = getStoredRoomInfo();
       if (storedInfo) {
         scheduleRejoin(storedInfo);
       }
-    });
+    };
 
-    socket.on('disconnect', () => {
+    const handleDisconnect = () => {
       setIsConnected(false);
-    });
+    };
+
+    socket.on('room:joined', handleRoomJoined);
+    socket.on('room:member-joined', handleMemberJoined);
+    socket.on('room:member-left', handleMemberLeft);
+    socket.on('room:deleted', handleRoomDeleted);
+    socket.on('play:update', handleStateChange);
+    socket.on('play:change', handleStateChange);
+    socket.on('live:change', handleStateChange);
+    socket.on('screen:start', handleStateChange);
+    socket.on('screen:stop', handleScreenStop);
+    socket.on('music:change', handleMusicState);
+    socket.on('music:update', handleMusicState);
+    socket.on('music:queue', handleMusicState);
+    socket.on('music:play', handleMusicPlay);
+    socket.on('music:pause', handleMusicPause);
+    socket.on('music:seek', handleMusicSeek);
+    socket.on('chat:message', handleChatMessage);
+    socket.on('state:cleared', handleStateCleared);
+    socket.on('connect', handleConnect);
+    socket.on('disconnect', handleDisconnect);
 
     return () => {
-      socket.off('room:joined');
-      socket.off('room:member-joined');
-      socket.off('room:member-left');
-      socket.off('room:deleted');
-      socket.off('play:update');
-      socket.off('play:change');
-      socket.off('live:change');
-      socket.off('screen:start');
-      socket.off('screen:stop');
-      socket.off('music:change');
-      socket.off('music:update');
-      socket.off('music:queue');
-      socket.off('music:play');
-      socket.off('music:pause');
-      socket.off('music:seek');
-      socket.off('chat:message');
-      socket.off('state:cleared');
-      socket.off('connect');
-      socket.off('disconnect');
+      socket.off('room:joined', handleRoomJoined);
+      socket.off('room:member-joined', handleMemberJoined);
+      socket.off('room:member-left', handleMemberLeft);
+      socket.off('room:deleted', handleRoomDeleted);
+      socket.off('play:update', handleStateChange);
+      socket.off('play:change', handleStateChange);
+      socket.off('live:change', handleStateChange);
+      socket.off('screen:start', handleStateChange);
+      socket.off('screen:stop', handleScreenStop);
+      socket.off('music:change', handleMusicState);
+      socket.off('music:update', handleMusicState);
+      socket.off('music:queue', handleMusicState);
+      socket.off('music:play', handleMusicPlay);
+      socket.off('music:pause', handleMusicPause);
+      socket.off('music:seek', handleMusicSeek);
+      socket.off('chat:message', handleChatMessage);
+      socket.off('state:cleared', handleStateCleared);
+      socket.off('connect', handleConnect);
+      socket.off('disconnect', handleDisconnect);
     };
-  }, [socket, currentRoom, onRoomDeleted, onStateCleared, scheduleRejoin]);
+  }, [socket, scheduleRejoin]);
 
   // 清理
   useEffect(() => {
