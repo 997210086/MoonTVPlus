@@ -368,6 +368,18 @@ jobs:
               -b "$tmp/cookies.txt" \
               -H 'Accept: application/json' \
               "$SITE/api/admin/config"
+
+            jq -e '
+              .Config.TVBoxBridgeConfig.Sites
+              | map(select(.key | IN(
+                  "huajuan_4k",
+                  "labi_4k",
+                  "kuaiying_4k",
+                  "wogg_4k",
+                  "huban_4k"
+                )))
+              | length == 5 and all(.enabled == false)
+            ' "$tmp/config.json" >/dev/null
           fi
 
           jq -r '
