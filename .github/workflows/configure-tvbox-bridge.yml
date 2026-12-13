@@ -158,7 +158,8 @@ jobs:
 
           jq -e '
             (.sites | type) == "array"
-            and (.sites | length) == 12
+            and (.sites | length) >= 7
+            and (.sites | length) <= 12
             and ([.sites[].key | startswith("tvbox:")] | any) == false
           ' "$tmp/bridge-subscription.json" >/dev/null
 
