@@ -263,6 +263,52 @@ jobs:
               '"\($ENV.SITE)/api/search?q=\($q | @uri)&_cb=\(now * 1000000 | floor)"'
           )"
 
+          request "$tmp/search-stream.sse" \
+            -b "$tmp/cookies.txt" \
+            -H 'Accept: text/event-stream' \
+            -H 'Cache-Control: no-cache' \
+            "$SITE/api/search/ws?q=$(jq -rn --arg q "$SEARCH_KEYWORD" '$q | @uri')&_cb=$(date +%s%N)"
+
+          jq -Rsc '
+            split("\n")
+            | map(
+                select(startswith("data:"))
+                | sub("^data:\\s*"; "")
+                | fromjson?
+                | select(. != null)
+              )
+            | {
+                eventCount:length,
+                start:(
+                  map(select(.type == "start"))
+                  | .[0] // null
+                ),
+                sourceResults:(
+                  map(select(.type == "source_result"))
+                  | length
+                ),
+                sourceErrors:(
+                  map(select(.type == "source_error"))
+                  | length
+                ),
+                tvboxResultCount:(
+                  [
+                    .[]?
+                    | select(.type == "source_result")
+                    | select((.source // "") | startswith("tvbox:"))
+                    | (.results // [] | length)
+                  ]
+                  | add // 0
+                ),
+                complete:(
+                  map(select(.type == "complete"))
+                  | .[0] // null
+                )
+              }
+          ' "$tmp/search-stream.sse" > "$tmp/search-stream-summary.json"
+
+          cat "$tmp/search-stream-summary.json"
+
           request "$tmp/search.json" \
             -b "$tmp/cookies.txt" \
             -H 'Accept: application/json' \
@@ -303,6 +349,7 @@ jobs:
             --argjson visibleTvboxSources "$(jq '.sources | length' "$tmp/tvbox-sources.json")" \
             --argjson singleSearch "$(cat "$tmp/tvbox-single-search.json")" \
             --argjson bridgeAggregate "$(cat "$tmp/bridge-aggregate-summary.json")" \
+            --argjson searchStream "$(cat "$tmp/search-stream-summary.json")" \
             --arg searchKeyword "$SEARCH_KEYWORD" \
             --argjson searchResults "$result_count" \
             --argjson tvboxResults "$tvbox_count" \
@@ -320,6 +367,7 @@ jobs:
                 firstTitle:($singleSearch.results[0].title // null)
               },
               bridgeAggregate:$bridgeAggregate,
+              searchStream:$searchStream,
               search:{
                 keyword:$searchKeyword,
                 total:$searchResults,
@@ -334,6 +382,7 @@ jobs:
           jq -e '.singleSearch.resultCount > 0' "$tmp/summary.json" >/dev/null
           jq -e '[.bridgeAggregate.sourceEvents[] | select(.count > 0)] | length > 0' \
             "$tmp/summary.json" >/dev/null
+          jq -e '.searchStream.tvboxResultCount > 0' "$tmp/summary.json" >/dev/null
 
           {
             echo '## TVBox bridge configured'

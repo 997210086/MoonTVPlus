@@ -3,7 +3,6 @@
 import { isCloudflareEnvironment } from '@/lib/bangumi.server';
 import { getConfig } from '@/lib/config';
 import { db } from '@/lib/db';
-import { toWebStream } from '@/lib/live-http';
 import { safeFetch } from '@/lib/safe-http';
 import {
   buildTVBoxBridgeSourceValue,
@@ -561,69 +560,63 @@ export async function* streamTVBoxBridgeSearch(
     signal,
   });
 
-  const body = toWebStream((response as any).body);
-  if (!response.ok || !body) {
+  if (!response.ok) {
     throw new Error(`tvbox-bridge 聚合搜索失败: ${response.status}`);
   }
 
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-
-      // SSE 事件以空行分隔；注释行（心跳）直接丢弃
-      let boundary = buffer.indexOf('\n\n');
-      while (boundary !== -1) {
-        const rawEvent = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        boundary = buffer.indexOf('\n\n');
-
-        const dataLines = rawEvent
-          .split('\n')
-          .filter((line) => line.startsWith('data:'))
-          .map((line) => line.slice(5).trim());
-        if (dataLines.length === 0) continue;
-
-        let payload: any;
-        try {
-          payload = JSON.parse(dataLines.join('\n'));
-        } catch {
-          continue;
-        }
-
-        const eventName = payload.event;
-        if (eventName === 'start') {
-          yield { type: 'start', total: Number(payload.total) || 0 };
-        } else if (eventName === 'source') {
-          yield {
-            type: 'source',
-            site: payload.site || { key: '', name: '' },
-            list: Array.isArray(payload.list) ? payload.list : [],
-            error: payload.error,
-            timedOut: payload.timedOut === true,
-          };
-        } else if (eventName === 'done') {
-          yield {
-            type: 'done',
-            count: Number(payload.count) || 0,
-            failed: Number(payload.failed) || 0,
-            timedOut: Number(payload.timedOut) || 0,
-          };
-        }
-      }
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // 流关闭后释放锁失败可以忽略。
+  // Workers 下桥接的聚合 SSE 可能是一次性缓冲响应。直接读完整文本再解析，
+  // 避免依赖 ReadableStream reader 的增量事件；Node 与 Workers 走同一路径。
+  const raw = (await response.text()).replace(/\r\n?/g, '\n');
+  for (const payload of parseTVBoxBridgeAggregateEvents(raw)) {
+    const eventName = payload.event;
+    if (eventName === 'start') {
+      yield { type: 'start', total: Number(payload.total) || 0 };
+    } else if (eventName === 'source') {
+      yield {
+        type: 'source',
+        site: payload.site || { key: '', name: '' },
+        list: Array.isArray(payload.list) ? payload.list : [],
+        error: payload.error,
+        timedOut: payload.timedOut === true,
+      };
+    } else if (eventName === 'done') {
+      yield {
+        type: 'done',
+        count: Number(payload.count) || 0,
+        failed: Number(payload.failed) || 0,
+        timedOut: Number(payload.timedOut) || 0,
+      };
     }
   }
+}
+
+/** 解析桥接聚合接口返回的 SSE；忽略心跳、空事件和损坏的单条事件。 */
+export function parseTVBoxBridgeAggregateEvents(raw: string): any[] {
+  const events: any[] = [];
+  let dataLines: string[] = [];
+
+  const flush = () => {
+    if (dataLines.length === 0) return;
+    try {
+      events.push(JSON.parse(dataLines.join('\n')));
+    } catch {
+      // 单条事件损坏不影响同批其它站点结果。
+    }
+    dataLines = [];
+  };
+
+  for (const line of raw.replace(/\r\n?/g, '\n').split('\n')) {
+    if (line === '') {
+      flush();
+      continue;
+    }
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trim());
+    }
+  }
+  flush();
+
+  return events;
 }
 
 /** 已解析出的本地可用站点（一个 site = 一个独立源条目） */
