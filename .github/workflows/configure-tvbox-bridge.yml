@@ -2,6 +2,12 @@ name: Configure TVBox bridge
 
 on:
   workflow_dispatch:
+    inputs:
+      disable_failed_4k:
+        description: Disable the five persistently failing TVBox 4K sites
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -336,6 +342,33 @@ jobs:
             -b "$tmp/cookies.txt" \
             -H 'Accept: application/json' \
             "$SITE/api/admin/config"
+
+          if [ "${{ inputs.disable_failed_4k }}" = "true" ]; then
+            disable_payload="$(
+              jq -n '{
+                action:"batch_disable",
+                keys:[
+                  "tvbox:huajuan_4k",
+                  "tvbox:labi_4k",
+                  "tvbox:kuaiying_4k",
+                  "tvbox:wogg_4k",
+                  "tvbox:huban_4k"
+                ]
+              }'
+            )"
+            request "$tmp/disable.json" \
+              -b "$tmp/cookies.txt" \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json' \
+              --data-binary "$disable_payload" \
+              "$SITE/api/admin/source"
+            jq -e '.ok == true' "$tmp/disable.json" >/dev/null
+
+            request "$tmp/config.json" \
+              -b "$tmp/cookies.txt" \
+              -H 'Accept: application/json' \
+              "$SITE/api/admin/config"
+          fi
 
           jq -r '
             .Config.TVBoxBridgeConfig.Sites
