@@ -1,0 +1,173 @@
+name: Configure TVBox bridge
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: configure-tvbox-bridge
+  cancel-in-progress: false
+
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Configure bridge and verify a real search
+        env:
+          SITE: https://moomtv.990720.xyz
+          OWNER_USERNAME: ${{ secrets.USERNAME }}
+          OWNER_PASSWORD: ${{ secrets.PASSWORD }}
+          TVBOX_BRIDGE_URL: ${{ secrets.TVBOX_BRIDGE_URL }}
+          TVBOX_BRIDGE_TOKEN: ${{ secrets.TVBOX_BRIDGE_TOKEN }}
+          TVBOX_SUBSCRIBE_TOKEN: ${{ secrets.TVBOX_SUBSCRIBE_TOKEN }}
+          CONFIG_URL: https://gist.githubusercontent.com/kbykb/f20276d7e08acf51ca0f5cfc4b1c640f/raw/cupo_x_sources_online.json
+          SEARCH_KEYWORD: 现在就出发
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          for name in SITE OWNER_USERNAME OWNER_PASSWORD TVBOX_BRIDGE_URL TVBOX_BRIDGE_TOKEN TVBOX_SUBSCRIBE_TOKEN; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Required repository secret is missing: $name"
+              exit 1
+            fi
+          done
+
+          login_payload="$(
+            jq -n \
+              --arg username "$OWNER_USERNAME" \
+              --arg password "$OWNER_PASSWORD" \
+              '{username:$username,password:$password}'
+          )"
+
+          curl -fsS --max-time 30 \
+            -c "$tmp/cookies.txt" \
+            -o "$tmp/login.json" \
+            -H 'Content-Type: application/json' \
+            --data-binary "$login_payload" \
+            "$SITE/api/login"
+
+          jq -e '.ok == true' "$tmp/login.json" >/dev/null
+
+          site() {
+            curl -fsS --max-time 120 \
+              -b "$tmp/cookies.txt" \
+              -H 'Accept: application/json' \
+              "$@"
+          }
+
+          save_payload="$(
+            jq -n \
+              --arg baseUrl "$TVBOX_BRIDGE_URL" \
+              --arg token "$TVBOX_BRIDGE_TOKEN" \
+              '{
+                action:"save",
+                Enabled:true,
+                BaseUrl:$baseUrl,
+                Token:$token
+              }'
+          )"
+
+          site \
+            -o "$tmp/save.json" \
+            -H 'Content-Type: application/json' \
+            --data-binary "$save_payload" \
+            "$SITE/api/admin/tvbox-bridge"
+
+          jq -e '.success == true' "$tmp/save.json" >/dev/null
+
+          load_payload="$(
+            jq -n --arg url "$CONFIG_URL" '{action:"load-config",url:$url}'
+          )"
+
+          site \
+            -o "$tmp/load.json" \
+            -H 'Content-Type: application/json' \
+            --data-binary "$load_payload" \
+            "$SITE/api/admin/tvbox-bridge"
+
+          jq -e '.success == true and .result.kind == "config"' "$tmp/load.json" >/dev/null
+
+          site -o "$tmp/status.json" "$SITE/api/admin/tvbox-bridge"
+
+          jq -e '
+            .config.Enabled == true
+            and (.config.ConfigUrl | length > 0)
+            and .status.configLoaded == true
+            and .status.sites == 12
+            and (.sites | length) == 12
+          ' "$tmp/status.json" >/dev/null
+
+          site -o "$tmp/subscription.json" \
+            "$SITE/api/tvbox/subscribe?token=$TVBOX_SUBSCRIBE_TOKEN"
+
+          jq -e '(.sites | type) == "array" and (.sites | length) > 0' \
+            "$tmp/subscription.json" >/dev/null
+
+          search_url="$(
+            jq -rn --arg q "$SEARCH_KEYWORD" \
+              '"\($ENV.SITE)/api/search?q=\($q | @uri)"'
+          )"
+
+          site -o "$tmp/search.json" "$search_url"
+
+          jq -e '(.results | type) == "array"' "$tmp/search.json" >/dev/null
+
+          result_count="$(jq -r '.results | length' "$tmp/search.json")"
+          tvbox_count="$(
+            jq -r '[.results[]? | select((.source // "") | startswith("tvbox:"))] | length' \
+              "$tmp/search.json"
+          )"
+
+          site -o "$tmp/config.json" "$SITE/api/admin/config"
+
+          jq -r '
+            .Config.TVBoxBridgeConfig.Sites
+            | map({
+                key,
+                name,
+                enabled:(.enabled != false),
+                weight:(.weight // 0),
+                searchable:(.searchable // 1)
+              })
+          ' "$tmp/config.json" > "$tmp/sites.json"
+
+          jq -n \
+            --argjson status "$(jq '.status' "$tmp/status.json")" \
+            --argjson sites "$(cat "$tmp/sites.json")" \
+            --argjson subscriptionSites "$(jq '.sites | length' "$tmp/subscription.json")" \
+            --arg searchKeyword "$SEARCH_KEYWORD" \
+            --argjson searchResults "$result_count" \
+            --argjson tvboxResults "$tvbox_count" \
+            '{
+              bridge:$status,
+              configuredSites:$sites,
+              subscriptionSites:$subscriptionSites,
+              search:{
+                keyword:$searchKeyword,
+                total:$searchResults,
+                tvbox:$tvboxResults
+              }
+            }' > "$tmp/summary.json"
+
+          cat "$tmp/summary.json"
+
+          {
+            echo '## TVBox bridge configured'
+            echo
+            echo '```json'
+            cat "$tmp/summary.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$tvbox_count" -eq 0 ]; then
+            echo "::warning::TVBox sites loaded, but this search returned no TVBox results."
+          fi
