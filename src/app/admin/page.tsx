@@ -48,6 +48,7 @@ import {
   Plus,
   Search,
   Send,
+  Server,
   Settings,
   Smartphone,
   Tablet,
@@ -72,7 +73,13 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 
-import { AdminConfig, AdminConfigResult, OpenListExtraSource } from '@/lib/admin.types';
+import {
+  AdminConfig,
+  AdminConfigResult,
+  OpenListExtraSource,
+} from '@/lib/admin.types';
+import { getAdminVideoSources } from '@/lib/admin-video-sources';
+import { resolveAnimeScheduleDataSourceSetting } from '@/lib/anime-schedule-source';
 import { getAuthInfoFromBrowserCookie } from '@/lib/auth';
 import { BookSource } from '@/lib/book.types';
 import {
@@ -80,12 +87,16 @@ import {
   FEATURE_PERMISSION_OPTIONS,
 } from '@/lib/feature-permissions';
 import { MAIN_SOURCE_NAME } from '@/lib/openlist-sources';
+import { isTVBoxBridgeSource } from '@/lib/tvbox-bridge.shared';
+import { getWebSearchProvider } from '@/lib/web-search-config';
+import { useBangumiProxyScript } from '@/hooks/useBangumiProxyScript';
 
 import AnimeSubscriptionComponent from '@/components/AnimeSubscriptionComponent';
 import CorrectDialog from '@/components/CorrectDialog';
 import DataMigration from '@/components/DataMigration';
 import OpenListPathInput from '@/components/OpenListPathInput';
 import PageLayout from '@/components/PageLayout';
+import TVBoxBridgeAdminComponent from '@/components/TVBoxBridgeAdminComponent';
 
 // 统一按钮样式系统
 const buttonStyles = {
@@ -149,6 +160,13 @@ const buttonStyles = {
 };
 
 const DEFAULT_GROUP_PERMISSIONS = [...ALL_FEATURE_PERMISSION_KEYS];
+
+/** 用户及用户组共用同一份可用视频源列表。 */
+const getPermissionSourceOptions = (config: AdminConfig | null) =>
+  getAdminVideoSources(config).filter(
+    (source) =>
+      !isTVBoxBridgeSource(source.key) || config?.TVBoxBridgeConfig?.Enabled
+  );
 
 /**
  * 备用源列表按索引存展开 / 检测状态，删除某项后需要平移索引，否则状态会错位到别的卡片上。
@@ -398,14 +416,13 @@ interface SiteConfig {
   TMDBProxy?: string;
   TMDBReverseProxy?: string;
   TMDBImageBaseUrl?: string;
-  BangumiDataSource?:
-    | 'direct'
-    | 'server-proxy'
-    | 'custom-baseurl'
-    | 'sakura';
+  BangumiDataSource?: 'direct' | 'server-proxy' | 'custom-baseurl' | 'sakura';
+  BangumiCustomBaseUrl?: string;
+  BangumiCustomImageBaseUrl?: string;
   BangumiApiBaseUrl?: string;
   BangumiImageBaseUrl?: string;
   BangumiProxy?: string;
+  AnimeScheduleDataSource?: AdminConfig['SiteConfig']['AnimeScheduleDataSource'];
   LiveChartProxy?: string;
   BannerDataSource?: string;
   RecommendationDataSource?: string;
@@ -468,6 +485,7 @@ interface LiveDataSource {
   disabled?: boolean;
   from: 'config' | 'custom';
   proxyMode?: 'full' | 'm3u8-only' | 'direct'; // 代理模式
+  tvbox?: NonNullable<AdminConfig['LiveConfig']>[number]['tvbox'];
 }
 
 // 自定义分类数据类型
@@ -487,6 +505,7 @@ interface CollapsibleTabProps {
   onToggle: () => void;
   children: React.ReactNode;
   isParent?: boolean;
+  contentClassName?: string;
 }
 
 const CollapsibleTab = ({
@@ -496,6 +515,7 @@ const CollapsibleTab = ({
   onToggle,
   children,
   isParent = false,
+  contentClassName,
 }: CollapsibleTabProps) => {
   return (
     <div
@@ -537,7 +557,11 @@ const CollapsibleTab = ({
       </button>
 
       {isExpanded && (
-        <div className={isParent ? 'px-0.5 md:px-6 py-4' : 'px-6 py-4'}>
+        <div
+          className={
+            contentClassName || (isParent ? 'px-0.5 md:px-6 py-4' : 'px-6 py-4')
+          }
+        >
           {children}
         </div>
       )}
@@ -2334,7 +2358,7 @@ const UserConfig = ({
                     选择可用的采集源：
                   </h4>
                   <div className='grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4'>
-                    {config?.SourceConfig?.map((source) => (
+                    {getPermissionSourceOptions(config).map((source) => (
                       <label
                         key={source.key}
                         className='flex items-center space-x-3 p-3 border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer transition-colors'
@@ -2357,11 +2381,15 @@ const UserConfig = ({
                           <div className='text-sm font-medium text-gray-900 dark:text-gray-100 truncate'>
                             {source.name}
                           </div>
-                          {source.api && (
+                          {source.api ? (
                             <div className='text-xs text-gray-500 dark:text-gray-400 truncate'>
                               {extractDomain(source.api)}
                             </div>
-                          )}
+                          ) : isTVBoxBridgeSource(source.key) ? (
+                            <div className='text-xs text-emerald-600 dark:text-emerald-400 truncate'>
+                              TVBox 桥接
+                            </div>
+                          ) : null}
                         </div>
                       </label>
                     ))}
@@ -2379,10 +2407,9 @@ const UserConfig = ({
                     </button>
                     <button
                       onClick={() => {
-                        const allApis =
-                          config?.SourceConfig?.filter(
-                            (source) => !source.disabled
-                          ).map((s) => s.key) || [];
+                        const allApis = getPermissionSourceOptions(config)
+                          .filter((source) => !source.disabled)
+                          .map((s) => s.key);
                         setSelectedApis(allApis);
                       }}
                       className={buttonStyles.quickAction}
@@ -2584,7 +2611,7 @@ const UserConfig = ({
                       可用视频源
                     </label>
                     <div className='grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3'>
-                      {config?.SourceConfig?.map((source) => (
+                      {getPermissionSourceOptions(config).map((source) => (
                         <label
                           key={source.key}
                           className='flex items-center space-x-3 p-3 border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer transition-colors'
@@ -2618,11 +2645,15 @@ const UserConfig = ({
                             <div className='text-sm font-medium text-gray-900 dark:text-gray-100 truncate'>
                               {source.name}
                             </div>
-                            {source.api && (
+                            {source.api ? (
                               <div className='text-xs text-gray-500 dark:text-gray-400 truncate'>
                                 {extractDomain(source.api)}
                               </div>
-                            )}
+                            ) : isTVBoxBridgeSource(source.key) ? (
+                              <div className='text-xs text-emerald-600 dark:text-emerald-400 truncate'>
+                                TVBox 桥接
+                              </div>
+                            ) : null}
                           </div>
                         </label>
                       ))}
@@ -2643,10 +2674,9 @@ const UserConfig = ({
                       </button>
                       <button
                         onClick={() => {
-                          const allApis =
-                            config?.SourceConfig?.filter(
-                              (source) => !source.disabled
-                            ).map((s) => s.key) || [];
+                          const allApis = getPermissionSourceOptions(config)
+                            .filter((source) => !source.disabled)
+                            .map((s) => s.key);
                           setNewUserGroup((prev) => ({
                             ...prev,
                             enabledApis: allApis,
@@ -2749,7 +2779,7 @@ const UserConfig = ({
                       可用视频源
                     </label>
                     <div className='grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3'>
-                      {config?.SourceConfig?.map((source) => (
+                      {getPermissionSourceOptions(config).map((source) => (
                         <label
                           key={source.key}
                           className='flex items-center space-x-3 p-3 border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer transition-colors'
@@ -2791,11 +2821,15 @@ const UserConfig = ({
                             <div className='text-sm font-medium text-gray-900 dark:text-gray-100 truncate'>
                               {source.name}
                             </div>
-                            {source.api && (
+                            {source.api ? (
                               <div className='text-xs text-gray-500 dark:text-gray-400 truncate'>
                                 {extractDomain(source.api)}
                               </div>
-                            )}
+                            ) : isTVBoxBridgeSource(source.key) ? (
+                              <div className='text-xs text-emerald-600 dark:text-emerald-400 truncate'>
+                                TVBox 桥接
+                              </div>
+                            ) : null}
                           </div>
                         </label>
                       ))}
@@ -2815,10 +2849,9 @@ const UserConfig = ({
                       </button>
                       <button
                         onClick={() => {
-                          const allApis =
-                            config?.SourceConfig?.filter(
-                              (source) => !source.disabled
-                            ).map((s) => s.key) || [];
+                          const allApis = getPermissionSourceOptions(config)
+                            .filter((source) => !source.disabled)
+                            .map((s) => s.key);
                           setEditingUserGroup((prev) =>
                             prev ? { ...prev, enabledApis: allApis } : null
                           );
@@ -4165,7 +4198,9 @@ const OpenListConfigComponent = ({
                           className='inline-flex flex-shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-sm font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/20'
                         >
                           <Wifi
-                            className={`h-4 w-4 ${checking ? 'animate-pulse' : ''}`}
+                            className={`h-4 w-4 ${
+                              checking ? 'animate-pulse' : ''
+                            }`}
                           />
                           <span className='hidden md:inline'>
                             {checking ? '检查中' : '检测'}
@@ -4329,7 +4364,9 @@ const OpenListConfigComponent = ({
                     type='button'
                     onClick={() => {
                       if (
-                        extraSources.some((source) => !(source.name || '').trim())
+                        extraSources.some(
+                          (source) => !(source.name || '').trim()
+                        )
                       ) {
                         showError('源名不能为空', showAlert);
                         return;
@@ -4390,7 +4427,8 @@ const OpenListConfigComponent = ({
             </button>
           </div>
           <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-            OpenList 中的视频文件夹路径，可以配置多个根目录；可分别为每个根目录选择所在源
+            OpenList
+            中的视频文件夹路径，可以配置多个根目录；可分别为每个根目录选择所在源
           </p>
         </div>
 
@@ -4405,7 +4443,9 @@ const OpenListConfigComponent = ({
             disabled={!enabled}
           />
           <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-            动漫磁力等离线下载任务的保存目录，默认为根目录 /；选择的源决定任务提交到哪个 OpenList（「存到私人影库」弹窗可临时改选）
+            动漫磁力等离线下载任务的保存目录，默认为根目录
+            /；选择的源决定任务提交到哪个
+            OpenList（「存到私人影库」弹窗可临时改选）
           </p>
         </div>
 
@@ -4537,7 +4577,9 @@ const OpenListConfigComponent = ({
                   <div className='flex items-start gap-2 rounded-lg bg-blue-50 dark:bg-blue-900/20 px-3 py-2.5 text-xs text-blue-700 dark:text-blue-300'>
                     <Info className='mt-px h-4 w-4 flex-shrink-0' />
                     <span>
-                      填写目录路径即可作用于其下所有影片（如 /videos）；加「源名@」前缀只对指定源生效（如 115@/videos）。更具体的路径优先。改完后点「保存配置」才会生效。
+                      填写目录路径即可作用于其下所有影片（如
+                      /videos）；加「源名@」前缀只对指定源生效（如
+                      115@/videos）。更具体的路径优先。改完后点「保存配置」才会生效。
                     </span>
                   </div>
                 </div>
@@ -4672,7 +4714,10 @@ const OpenListConfigComponent = ({
                                     max={1440}
                                     value={row.proxyCacheMinutes}
                                     onChange={(e) => {
-                                      const value = parseInt(e.target.value, 10);
+                                      const value = parseInt(
+                                        e.target.value,
+                                        10
+                                      );
                                       setPathMetaRows((rows) =>
                                         rows.map((r, i) =>
                                           i === index
@@ -4782,7 +4827,9 @@ const OpenListConfigComponent = ({
                   <button
                     type='button'
                     onClick={() => {
-                      if (pathMetaRows.some((row) => !(row.path || '').trim())) {
+                      if (
+                        pathMetaRows.some((row) => !(row.path || '').trim())
+                      ) {
                         showError('路径不能为空', showAlert);
                         return;
                       }
@@ -6984,7 +7031,9 @@ const EmbyConfigComponent = ({
                   className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 dark:bg-gray-700 dark:text-white text-sm'
                 />
                 <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
-                  仅用于账号认证登录请求，示例：MediaBrowser Client=&quot;moontvplus&quot;, Device=&quot;Web&quot;, DeviceId=&quot;moontvplus-web&quot;, Version=&quot;1.0.0&quot;
+                  仅用于账号认证登录请求，示例：MediaBrowser
+                  Client=&quot;moontvplus&quot;, Device=&quot;Web&quot;,
+                  DeviceId=&quot;moontvplus-web&quot;, Version=&quot;1.0.0&quot;
                 </p>
               </div>
             </div>
@@ -7086,9 +7135,9 @@ const VideoSourceConfig = ({
   const [showValidationModal, setShowValidationModal] = useState(false);
   const [showWeightModal, setShowWeightModal] = useState(false);
   const [showSpecialSourcesModal, setShowSpecialSourcesModal] = useState(false);
-  const [showClientAdSourcesModal, setShowClientAdSourcesModal] = useState(false);
-  const [specialSourceDraftApis, setSpecialSourceDraftApis] = useState<string[]>([]);
-  const [clientAdSourceDraftApis, setClientAdSourceDraftApis] = useState<string[]>([]);
+  const [specialSourceDraftApis, setSpecialSourceDraftApis] = useState<
+    string[]
+  >([]);
   const [weightDraftSources, setWeightDraftSources] = useState<DataSource[]>(
     []
   );
@@ -7140,7 +7189,7 @@ const VideoSourceConfig = ({
   // 初始化
   useEffect(() => {
     if (config?.SourceConfig) {
-      setSources(config.SourceConfig);
+      setSources(getAdminVideoSources(config));
       // 进入时重置 orderChanged
       setOrderChanged(false);
       // 重置选择状态
@@ -7240,7 +7289,6 @@ const VideoSourceConfig = ({
     });
   };
 
-
   const openSpecialSourcesModal = () => {
     setSpecialSourceDraftApis(config?.SpecialSourceApis || []);
     setShowSpecialSourcesModal(true);
@@ -7263,33 +7311,10 @@ const VideoSourceConfig = ({
     });
   };
 
-  const openClientAdSourcesModal = () => {
-    setClientAdSourceDraftApis(config?.ClientAdSourceApis || []);
-    setShowClientAdSourcesModal(true);
-  };
-
-  const closeClientAdSourcesModal = () => {
-    setShowClientAdSourcesModal(false);
-    setClientAdSourceDraftApis([]);
-  };
-
-  const handleSaveClientAdSources = async () => {
-    await withLoading('saveClientAdSources', async () => {
-      await callSourceApi({
-        action: 'set_client_ad_sources',
-        keys: clientAdSourceDraftApis,
-      });
-      closeClientAdSourcesModal();
-    }).catch(() => {
-      console.error('操作失败', 'set_client_ad_sources');
-    });
-  };
-
   const handleSaveSpecialSources = async () => {
-    const enabledSourceKeys =
-      config?.SourceConfig?.filter((source) => !source.disabled).map(
-        (source) => source.key
-      ) || [];
+    const enabledSourceKeys = sources
+      .filter((source) => !source.disabled)
+      .map((source) => source.key);
     const selectedSet = new Set(specialSourceDraftApis);
     const selectedAllEnabledSources =
       enabledSourceKeys.length > 0 &&
@@ -7563,14 +7588,17 @@ const VideoSourceConfig = ({
       setValidationResults([]); // 清空之前的结果
       setShowValidationModal(false); // 立即关闭弹窗
 
-      // 初始化所有视频源为检测中状态
-      const initialResults = sources.map((source) => ({
-        key: source.key,
-        name: source.name,
-        status: 'validating' as const,
-        message: '检测中...',
-        resultCount: 0,
-      }));
+      // CMS 有效性检测不走桥接接口。
+      const initialResults = sources
+        .filter((source) => !isTVBoxBridgeSource(source.key))
+        .map((source) => ({
+          key: source.key,
+          name: source.name,
+          status: 'validating' as const,
+          message: '检测中...',
+          resultCount: 0,
+        }));
+
       setValidationResults(initialResults);
 
       try {
@@ -7864,7 +7892,7 @@ const VideoSourceConfig = ({
           className='px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-gray-100 max-w-[12rem] truncate'
           title={source.api}
         >
-          {source.api}
+          {isTVBoxBridgeSource(source.key) ? 'TVBox 桥接' : source.api}
         </td>
         <td
           className='px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-gray-100 max-w-[8rem] truncate'
@@ -7884,49 +7912,57 @@ const VideoSourceConfig = ({
           </span>
         </td>
         <td className='px-6 py-4 whitespace-nowrap text-center'>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              handleToggleProxyMode(source.key);
-            }}
-            disabled={isLoading(`toggleProxyMode_${source.key}`)}
-            className={`relative inline-flex items-center h-6 w-11 rounded-full transition-colors ${
-              source.proxyMode
-                ? 'bg-blue-600 dark:bg-blue-500'
-                : 'bg-gray-200 dark:bg-gray-700'
-            } ${
-              isLoading(`toggleProxyMode_${source.key}`)
-                ? 'opacity-50 cursor-not-allowed'
-                : 'cursor-pointer'
-            }`}
-            title={source.proxyMode ? '代理模式已启用' : '代理模式已禁用'}
-          >
-            <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                source.proxyMode ? 'translate-x-6' : 'translate-x-1'
+          {isTVBoxBridgeSource(source.key) ? (
+            <span className='text-gray-400'>—</span>
+          ) : (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                handleToggleProxyMode(source.key);
+              }}
+              disabled={isLoading(`toggleProxyMode_${source.key}`)}
+              className={`relative inline-flex items-center h-6 w-11 rounded-full transition-colors ${
+                source.proxyMode
+                  ? 'bg-blue-600 dark:bg-blue-500'
+                  : 'bg-gray-200 dark:bg-gray-700'
+              } ${
+                isLoading(`toggleProxyMode_${source.key}`)
+                  ? 'opacity-50 cursor-not-allowed'
+                  : 'cursor-pointer'
               }`}
-            />
-          </button>
+              title={source.proxyMode ? '代理模式已启用' : '代理模式已禁用'}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                  source.proxyMode ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          )}
         </td>
         <td className='px-6 py-4 whitespace-nowrap max-w-[1rem]'>
-          {(() => {
-            const status = getValidationStatus(source.key);
-            if (!status) {
+          {isTVBoxBridgeSource(source.key) ? (
+            <span className='text-gray-400'>—</span>
+          ) : (
+            (() => {
+              const status = getValidationStatus(source.key);
+              if (!status) {
+                return (
+                  <span className='px-2 py-1 text-xs rounded-full bg-gray-100 dark:bg-gray-900/20 text-gray-600 dark:text-gray-400'>
+                    未检测
+                  </span>
+                );
+              }
               return (
-                <span className='px-2 py-1 text-xs rounded-full bg-gray-100 dark:bg-gray-900/20 text-gray-600 dark:text-gray-400'>
-                  未检测
+                <span
+                  className={`px-2 py-1 text-xs rounded-full ${status.className}`}
+                  title={status.message}
+                >
+                  {status.icon} {status.text}
                 </span>
               );
-            }
-            return (
-              <span
-                className={`px-2 py-1 text-xs rounded-full ${status.className}`}
-                title={status.message}
-              >
-                {status.icon} {status.text}
-              </span>
-            );
-          })()}
+            })()
+          )}
         </td>
         <td className='px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-2'>
           <button
@@ -8125,9 +8161,7 @@ const VideoSourceConfig = ({
     if (keys.length === 0) {
       showAlert({
         type: 'warning',
-        title: `没有需要${
-          action === 'batch_enable' ? '启用' : '禁用'
-        }的视频源`,
+        title: `没有需要${action === 'batch_enable' ? '启用' : '禁用'}的视频源`,
         message: emptyMessage,
       });
       return;
@@ -8254,19 +8288,6 @@ const VideoSourceConfig = ({
                 >
                   <Settings size={14} />
                   <span>权重设置</span>
-                </button>
-                <button
-                  onClick={openClientAdSourcesModal}
-                  className={`${buttonStyles.secondary} flex shrink-0 items-center gap-1.5 whitespace-nowrap`}
-                  title='选择在手机/电视客户端播放时自动去广告的视频源'
-                >
-                  <Settings size={14} />
-                  <span>客户端广告配置</span>
-                  {(config?.ClientAdSourceApis?.length || 0) > 0 && (
-                    <span className='rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'>
-                      {config?.ClientAdSourceApis?.length}
-                    </span>
-                  )}
                 </button>
               </div>
             </div>
@@ -8597,7 +8618,6 @@ const VideoSourceConfig = ({
         </table>
       </div>
 
-
       {showSpecialSourcesModal &&
         createPortal(
           <div
@@ -8614,7 +8634,8 @@ const VideoSourceConfig = ({
                     特殊源设置
                   </h3>
                   <p className='mt-1 text-sm text-gray-600 dark:text-gray-400'>
-                    选中的视频源对普通搜索完全隐藏，只在 /under 入口可用；/under 也不会出现普通源。开关状态见 /sp。
+                    选中的视频源对普通搜索完全隐藏，只在 /under 入口可用；/under
+                    也不会出现普通源。开关状态见 /sp。
                   </p>
                 </div>
                 <button
@@ -8632,12 +8653,12 @@ const VideoSourceConfig = ({
                     配置说明
                   </div>
                   <p className='mt-1 text-sm text-rose-700 dark:text-rose-400'>
-                    这里维护的是特殊源列表，不是用户权限；TVBox、OrionTV、WebTV 始终不会使用这些特殊源。
+                    TVBox 客户端、OrionTV、WebTV 的订阅不会包含特殊源。
                   </p>
                 </div>
 
                 <div className='grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3'>
-                  {config?.SourceConfig?.map((source) => (
+                  {sources.map((source) => (
                     <label
                       key={source.key}
                       className='flex cursor-pointer items-center space-x-3 rounded-lg border border-gray-200 p-3 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-900/50'
@@ -8648,7 +8669,9 @@ const VideoSourceConfig = ({
                         onChange={(e) => {
                           if (e.target.checked) {
                             setSpecialSourceDraftApis((prev) =>
-                              prev.includes(source.key) ? prev : [...prev, source.key]
+                              prev.includes(source.key)
+                                ? prev
+                                : [...prev, source.key]
                             );
                           } else {
                             setSpecialSourceDraftApis((prev) =>
@@ -8681,10 +8704,9 @@ const VideoSourceConfig = ({
                   </button>
                   <button
                     onClick={() => {
-                      const allApis =
-                        config?.SourceConfig?.filter((source) => !source.disabled).map(
-                          (source) => source.key
-                        ) || [];
+                      const allApis = sources
+                        .filter((source) => !source.disabled)
+                        .map((source) => source.key);
                       setSpecialSourceDraftApis(allApis);
                     }}
                     className={buttonStyles.quickAction}
@@ -8699,7 +8721,10 @@ const VideoSourceConfig = ({
                       {specialSourceDraftApis.length} 个源
                     </span>
                   </span>
-                  <button onClick={closeSpecialSourcesModal} className={buttonStyles.secondary}>
+                  <button
+                    onClick={closeSpecialSourcesModal}
+                    className={buttonStyles.secondary}
+                  >
                     取消
                   </button>
                   <button
@@ -8712,119 +8737,6 @@ const VideoSourceConfig = ({
                     }`}
                   >
                     {isLoading('saveSpecialSources') ? '保存中...' : '保存'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
-
-      {showClientAdSourcesModal &&
-        createPortal(
-          <div
-            className='fixed inset-0 z-[10000] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm'
-            onClick={closeClientAdSourcesModal}
-          >
-            <div
-              className='flex max-h-[84vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl dark:border-gray-700 dark:bg-gray-800'
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className='flex items-start justify-between gap-4 border-b border-gray-200 px-6 py-5 dark:border-gray-700'>
-                <div>
-                  <h3 className='text-xl font-semibold text-gray-900 dark:text-gray-100'>
-                    客户端去广告配置
-                  </h3>
-                  <p className='mt-1 text-sm text-amber-500 dark:text-amber-400'>
-                    ⚠️客户端已具备本地去广告功能，该功能可能在未来移除
-                  </p>
-                </div>
-                <button
-                  onClick={closeClientAdSourcesModal}
-                  className='text-2xl leading-none text-gray-400 transition-colors hover:text-gray-600 dark:hover:text-gray-300'
-                  aria-label='关闭客户端去广告配置弹窗'
-                >
-                  ×
-                </button>
-              </div>
-
-              <div className='min-h-0 flex-1 overflow-y-auto px-6 py-5'>
-                <div className='grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3'>
-                  {config?.SourceConfig?.map((source) => (
-                    <label
-                      key={source.key}
-                      className='flex cursor-pointer items-center space-x-3 rounded-lg border border-gray-200 p-3 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-900/50'
-                    >
-                      <input
-                        type='checkbox'
-                        checked={clientAdSourceDraftApis.includes(source.key)}
-                        onChange={(e) => {
-                          if (e.target.checked) {
-                            setClientAdSourceDraftApis((prev) =>
-                              prev.includes(source.key) ? prev : [...prev, source.key]
-                            );
-                          } else {
-                            setClientAdSourceDraftApis((prev) =>
-                              prev.filter((api) => api !== source.key)
-                            );
-                          }
-                        }}
-                        className='rounded border-gray-300 text-amber-600 focus:ring-amber-500 dark:border-gray-600 dark:bg-gray-700'
-                      />
-                      <div className='min-w-0 flex-1'>
-                        <div className='truncate text-sm font-medium text-gray-900 dark:text-gray-100'>
-                          {source.name}
-                        </div>
-                        <div className='truncate text-xs text-gray-500 dark:text-gray-400'>
-                          {source.key}
-                        </div>
-                      </div>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div className='flex flex-wrap items-center justify-between gap-3 border-t border-gray-200 bg-gray-50 px-6 py-4 dark:border-gray-700 dark:bg-gray-900/30'>
-                <div className='flex flex-wrap gap-2'>
-                  <button
-                    onClick={() => setClientAdSourceDraftApis([])}
-                    className={buttonStyles.quickAction}
-                  >
-                    全不选
-                  </button>
-                  <button
-                    onClick={() => {
-                      const allApis =
-                        config?.SourceConfig?.filter((source) => !source.disabled).map(
-                          (source) => source.key
-                        ) || [];
-                      setClientAdSourceDraftApis(allApis);
-                    }}
-                    className={buttonStyles.quickAction}
-                  >
-                    全选启用源
-                  </button>
-                </div>
-                <div className='flex items-center gap-3'>
-                  <span className='text-sm text-gray-600 dark:text-gray-400'>
-                    已选择：
-                    <span className='font-medium text-amber-600 dark:text-amber-400'>
-                      {clientAdSourceDraftApis.length} 个源
-                    </span>
-                  </span>
-                  <button onClick={closeClientAdSourcesModal} className={buttonStyles.secondary}>
-                    取消
-                  </button>
-                  <button
-                    onClick={handleSaveClientAdSources}
-                    disabled={isLoading('saveClientAdSources')}
-                    className={`px-4 py-2 ${
-                      isLoading('saveClientAdSources')
-                        ? buttonStyles.disabled
-                        : buttonStyles.success
-                    }`}
-                  >
-                    {isLoading('saveClientAdSources') ? '保存中...' : '保存'}
                   </button>
                 </div>
               </div>
@@ -11430,10 +11342,8 @@ const ThemeConfigComponent = ({
                   <div
                     className='w-8 flex flex-col items-center pt-1 pb-2 text-[#4a2600] font-extrabold text-sm'
                     style={{
-                      background:
-                        'linear-gradient(180deg,#ffd54a,#ff8a3d)',
-                      clipPath:
-                        'polygon(0 0,100% 0,100% 100%,50% 84%,0 100%)',
+                      background: 'linear-gradient(180deg,#ffd54a,#ff8a3d)',
+                      clipPath: 'polygon(0 0,100% 0,100% 100%,50% 84%,0 100%)',
                     }}
                   >
                     <span className='flex gap-[1px] mb-[1px]'>
@@ -11477,8 +11387,7 @@ const ThemeConfigComponent = ({
                     <div
                       className='relative z-10 w-8 h-8 rounded-full flex flex-col items-center justify-center text-[#4a2600] font-extrabold text-[11px] leading-none border-2 border-white/70'
                       style={{
-                        background:
-                          'linear-gradient(135deg,#ffd54a,#ff8a3d)',
+                        background: 'linear-gradient(135deg,#ffd54a,#ff8a3d)',
                       }}
                     >
                       <span className='flex flex-col items-center -mb-[1px]'>
@@ -11588,9 +11497,12 @@ const SiteConfigComponent = ({
   const { alertModal, showAlert, hideAlert } = useAlertModal();
   const { isLoading, withLoading } = useLoadingState();
   const [showEnableCommentsModal, setShowEnableCommentsModal] = useState(false);
-  const [bangumiProxyScript, setBangumiProxyScript] = useState('');
-  const [bangumiProxyScriptCopied, setBangumiProxyScriptCopied] =
-    useState(false);
+  const {
+    preview: bangumiProxyScriptPreview,
+    handleToggle: handleBangumiProxyScriptToggle,
+    copyScript: copyBangumiProxyScript,
+    copyLabel: bangumiProxyScriptCopyLabel,
+  } = useBangumiProxyScript();
   const [siteSettings, setSiteSettings] = useState<SiteConfig>({
     SiteName: '',
     Announcement: '',
@@ -11612,9 +11524,12 @@ const SiteConfigComponent = ({
     TMDBReverseProxy: '',
     TMDBImageBaseUrl: 'https://image.tmdb.org',
     BangumiDataSource: 'direct',
+    BangumiCustomBaseUrl: '',
+    BangumiCustomImageBaseUrl: '',
     BangumiApiBaseUrl: 'https://api.bgm.tv',
     BangumiImageBaseUrl: '',
     BangumiProxy: '',
+    AnimeScheduleDataSource: resolveAnimeScheduleDataSourceSetting(),
     LiveChartProxy: '',
     BannerDataSource: 'Douban',
     RecommendationDataSource: 'Mixed',
@@ -11707,15 +11622,6 @@ const SiteConfigComponent = ({
   };
 
   useEffect(() => {
-    fetch('/scripts/bangumi-proxy.worker.js')
-      .then((response) => (response.ok ? response.text() : ''))
-      .then(setBangumiProxyScript)
-      .catch((error) => {
-        console.error('加载 Bangumi Workers 脚本失败:', error);
-      });
-  }, []);
-
-  useEffect(() => {
     if (config?.SiteConfig) {
       setSiteSettings({
         ...config.SiteConfig,
@@ -11739,10 +11645,16 @@ const SiteConfigComponent = ({
         TMDBImageBaseUrl:
           config.SiteConfig.TMDBImageBaseUrl || 'https://image.tmdb.org',
         BangumiDataSource: config.SiteConfig.BangumiDataSource || 'direct',
+        BangumiCustomBaseUrl: config.SiteConfig.BangumiCustomBaseUrl || '',
+        BangumiCustomImageBaseUrl:
+          config.SiteConfig.BangumiCustomImageBaseUrl || '',
         BangumiApiBaseUrl:
           config.SiteConfig.BangumiApiBaseUrl || 'https://api.bgm.tv',
         BangumiImageBaseUrl: config.SiteConfig.BangumiImageBaseUrl || '',
         BangumiProxy: config.SiteConfig.BangumiProxy || '',
+        AnimeScheduleDataSource: resolveAnimeScheduleDataSourceSetting(
+          config.SiteConfig.AnimeScheduleDataSource
+        ),
         LiveChartProxy: config.SiteConfig.LiveChartProxy || '',
         BannerDataSource: config.SiteConfig.BannerDataSource || 'Douban',
         RecommendationDataSource:
@@ -11843,12 +11755,10 @@ const SiteConfigComponent = ({
   };
 
   const handleCopyBangumiProxyScript = async () => {
-    if (!bangumiProxyScript) return;
     try {
-      await navigator.clipboard.writeText(bangumiProxyScript);
-      setBangumiProxyScriptCopied(true);
-      showSuccess('已复制 Bangumi Workers 脚本', showAlert);
-      setTimeout(() => setBangumiProxyScriptCopied(false), 2000);
+      if (await copyBangumiProxyScript()) {
+        showSuccess('已复制 Bangumi Workers 脚本', showAlert);
+      }
     } catch (error) {
       console.error('复制 Bangumi Workers 脚本失败:', error);
       showError('复制失败', showAlert);
@@ -12616,8 +12526,8 @@ const SiteConfigComponent = ({
               className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 focus:border-transparent'
             />
             <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-              用户未在本地数据源设置中配置 TMDB 图片地址时，图片默认使用该地址（默认
-              https://image.tmdb.org）
+              用户未在本地数据源设置中配置 TMDB
+              图片地址时，图片默认使用该地址（默认 https://image.tmdb.org）
             </p>
           </div>
         </div>
@@ -12642,7 +12552,7 @@ const SiteConfigComponent = ({
               {[
                 { value: 'direct', label: '直连' },
                 { value: 'server-proxy', label: '服务器代理' },
-                { value: 'sakura', label: '桜色镜像站' },
+                { value: 'sakura', label: '镜像站' },
                 { value: 'custom-baseurl', label: '自定义 Base URL' },
               ].map((option) => (
                 <button
@@ -12671,6 +12581,62 @@ const SiteConfigComponent = ({
             </p>
           </div>
 
+          {siteSettings.BangumiDataSource === 'custom-baseurl' && (
+            <>
+              <div>
+                <label
+                  htmlFor='bangumi-custom-base-url'
+                  className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'
+                >
+                  动漫自定义 Base URL
+                </label>
+                <input
+                  id='bangumi-custom-base-url'
+                  type='text'
+                  placeholder='例如: https://bangumi-proxy.example.com'
+                  value={siteSettings.BangumiCustomBaseUrl || ''}
+                  onChange={(e) =>
+                    setSiteSettings((prev) => ({
+                      ...prev,
+                      BangumiCustomBaseUrl: e.target.value,
+                    }))
+                  }
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 focus:border-transparent'
+                />
+                <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+                  自定义数据源使用的默认 API
+                  地址，用户可在本地网络配置中覆盖。留空时使用
+                  https://api.bgm.tv。
+                </p>
+              </div>
+              <div>
+                <label
+                  htmlFor='bangumi-custom-image-base-url'
+                  className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'
+                >
+                  动漫图片 Base URL
+                </label>
+                <input
+                  id='bangumi-custom-image-base-url'
+                  type='text'
+                  placeholder='例如: https://bangumi-proxy.example.com'
+                  value={siteSettings.BangumiCustomImageBaseUrl || ''}
+                  onChange={(e) =>
+                    setSiteSettings((prev) => ({
+                      ...prev,
+                      BangumiCustomImageBaseUrl: e.target.value,
+                    }))
+                  }
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 focus:border-transparent'
+                />
+                <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+                  只填写图片代理的基础地址，原始图片地址由程序自动拼接。
+                  用户可在本地网络配置中覆盖；留空时使用原始图片地址。
+                </p>
+              </div>
+            </>
+          )}
+
           <div>
             <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
               Bangumi Base URL
@@ -12688,8 +12654,8 @@ const SiteConfigComponent = ({
               className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 focus:border-transparent'
             />
             <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-              Bangumi 官方或自建反代地址，不要带末尾路径，例如
-              https://api.bgm.tv。
+              用于服务器代理及番剧时刻表的 Bangumi API
+              请求，可填写官方或自建反代地址，例如 https://api.bgm.tv。
             </p>
           </div>
 
@@ -12710,9 +12676,8 @@ const SiteConfigComponent = ({
               className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 focus:border-transparent'
             />
             <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-              用于替换 Bangumi
-              图片域名。只需填写基础部分，不需要填写完整图片路径，例如
-              https://lain.bgm.tv。
+              用于服务器代理访问 Bangumi 图片。只需填写代理基础地址，请求格式为
+              {'基础地址/原始图片完整 URL'}，留空时请求原始图片地址。
             </p>
           </div>
 
@@ -12739,6 +12704,38 @@ const SiteConfigComponent = ({
           </div>
 
           <div>
+            <label
+              htmlFor='anime-schedule-data-source'
+              className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'
+            >
+              时刻表数据源
+            </label>
+            <select
+              id='anime-schedule-data-source'
+              value={resolveAnimeScheduleDataSourceSetting(
+                siteSettings.AnimeScheduleDataSource
+              )}
+              onChange={(event) => {
+                const value = event.target.value;
+                setSiteSettings((prev) => ({
+                  ...prev,
+                  AnimeScheduleDataSource:
+                    resolveAnimeScheduleDataSourceSetting(value),
+                }));
+              }}
+              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 focus:border-transparent'
+            >
+              <option value='anilist'>AniList（默认）</option>
+              <option value='auto'>自动</option>
+              <option value='bangumi'>Bangumi + LiveChart</option>
+              <option value='yuc'>YUC（長門番堂）</option>
+            </select>
+            <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+              仅影响动漫时刻表，不影响每日放送卡片。保存后刷新页面生效。
+            </p>
+          </div>
+
+          <div>
             <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
               LiveChart 系统代理
             </label>
@@ -12759,15 +12756,19 @@ const SiteConfigComponent = ({
             </p>
           </div>
 
-          <details className='group rounded-lg border border-green-200 bg-green-50/60 p-4 dark:border-green-900/50 dark:bg-green-900/10'>
+          <details
+            onToggle={handleBangumiProxyScriptToggle}
+            className='group rounded-lg border border-green-200 bg-green-50/60 p-4 dark:border-green-900/50 dark:bg-green-900/10'
+          >
             <summary className='flex cursor-pointer list-none items-start justify-between gap-3'>
               <div className='min-w-0'>
                 <label className='block text-sm font-medium text-gray-700 dark:text-gray-300'>
                   Bangumi Cloudflare Workers 代理脚本
                 </label>
                 <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-                  复制后粘贴到 Cloudflare Workers，部署后的域名可填入
-                  Bangumi Base URL 和 Bangumi 图片 Base URL。
+                  复制后粘贴到 Cloudflare Workers，部署后的域名可填入 动漫自定义
+                  Base URL、动漫图片 Base URL、Bangumi Base URL 和 Bangumi 图片
+                  Base URL。
                 </p>
               </div>
               <div className='flex shrink-0 items-center gap-2'>
@@ -12778,20 +12779,16 @@ const SiteConfigComponent = ({
                     e.stopPropagation();
                     handleCopyBangumiProxyScript();
                   }}
-                  disabled={!bangumiProxyScript}
-                  className='inline-flex items-center gap-1.5 rounded-lg bg-green-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-50'
+                  className='inline-flex items-center gap-1.5 rounded-lg bg-green-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-green-700'
                 >
                   <Copy className='h-3.5 w-3.5' />
-                  {bangumiProxyScriptCopied ? '已复制' : '复制脚本'}
+                  {bangumiProxyScriptCopyLabel}
                 </button>
                 <ChevronDown className='h-4 w-4 text-green-600 transition-transform group-open:rotate-180 dark:text-green-400' />
               </div>
             </summary>
             <pre className='mt-3 max-h-48 overflow-auto rounded-lg border border-gray-200 bg-white p-3 text-xs text-gray-700 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-300'>
-              <code>
-                {bangumiProxyScript ||
-                  '正在加载 /scripts/bangumi-proxy.worker.js ...'}
-              </code>
+              <code>{bangumiProxyScriptPreview}</code>
             </pre>
           </details>
         </div>
@@ -13075,7 +13072,8 @@ const SiteConfigComponent = ({
                 启用流量统计
               </label>
               <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-                开启后将在页面中注入统计脚本，支持 Umami、Google Analytics 和自定义代码
+                开启后将在页面中注入统计脚本，支持 Umami、Google Analytics
+                和自定义代码
               </p>
             </div>
             <button
@@ -13116,14 +13114,20 @@ const SiteConfigComponent = ({
                   onChange={(e) =>
                     setSiteSettings((prev) => ({
                       ...prev,
-                      AnalyticsProvider: e.target.value as 'umami' | 'google' | 'clarity' | 'custom',
+                      AnalyticsProvider: e.target.value as
+                        | 'umami'
+                        | 'google'
+                        | 'clarity'
+                        | 'custom',
                     }))
                   }
                   className='mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200'
                 >
                   <option value='umami'>Umami（开源，自托管）</option>
                   <option value='google'>Google Analytics</option>
-                  <option value='clarity'>Microsoft Clarity（免费，热力图+会话回放）</option>
+                  <option value='clarity'>
+                    Microsoft Clarity（免费，热力图+会话回放）
+                  </option>
                   <option value='custom'>自定义代码</option>
                 </select>
               </div>
@@ -13191,7 +13195,8 @@ const SiteConfigComponent = ({
                     className='mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200'
                   />
                   <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-                    Google Analytics 4 的 Measurement ID，在 GA 后台「数据流」中获取
+                    Google Analytics 4 的 Measurement ID，在 GA
+                    后台「数据流」中获取
                   </p>
                 </div>
               )}
@@ -13214,7 +13219,8 @@ const SiteConfigComponent = ({
                     className='mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200'
                   />
                   <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-                    Microsoft Clarity 的 Project ID，在 clarity.microsoft.com 项目设置中获取
+                    Microsoft Clarity 的 Project ID，在 clarity.microsoft.com
+                    项目设置中获取
                   </p>
                 </div>
               )}
@@ -13237,7 +13243,8 @@ const SiteConfigComponent = ({
                     className='mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 font-mono text-sm dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200'
                   />
                   <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-                    支持任意第三方统计服务的脚本代码，将直接注入到页面 &lt;head&gt; 中
+                    支持任意第三方统计服务的脚本代码，将直接注入到页面
+                    &lt;head&gt; 中
                   </p>
                 </div>
               )}
@@ -15855,7 +15862,6 @@ const XiaoyaConfigComponent = ({
   );
 };
 
-
 // Telegram Bot 配置组件
 const TelegramConfigComponent = ({
   config,
@@ -15923,7 +15929,10 @@ const TelegramConfigComponent = ({
         showSuccess('Telegram 配置保存成功', showAlert);
         await refreshConfig();
       } catch (error) {
-        showError(error instanceof Error ? error.message : '保存失败', showAlert);
+        showError(
+          error instanceof Error ? error.message : '保存失败',
+          showAlert
+        );
         throw error;
       }
     });
@@ -15939,9 +15948,10 @@ const TelegramConfigComponent = ({
           throw new Error('请先填写 Bot Token、Bot 用户名 和 Webhook Secret');
         }
 
-        const webhookUrlValue = webhookSecret === '******'
-          ? ''
-          : `${window.location.origin}/api/telegram/webhook/${webhookSecret}`;
+        const webhookUrlValue =
+          webhookSecret === '******'
+            ? ''
+            : `${window.location.origin}/api/telegram/webhook/${webhookSecret}`;
         const response = await fetch('/api/admin/telegram', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -15955,13 +15965,20 @@ const TelegramConfigComponent = ({
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
           const telegramDetail = data.telegram
-            ? `（HTTP ${data.telegram.status || '-'}，响应：${data.telegram.body || data.telegram.statusText || '-'}）`
+            ? `（HTTP ${data.telegram.status || '-'}，响应：${
+                data.telegram.body || data.telegram.statusText || '-'
+              }）`
             : '';
-          throw new Error(`${data.error || 'Webhook 设置失败'}${telegramDetail}`);
+          throw new Error(
+            `${data.error || 'Webhook 设置失败'}${telegramDetail}`
+          );
         }
         showSuccess('Webhook 设置成功', showAlert);
       } catch (error) {
-        showError(error instanceof Error ? error.message : 'Webhook 设置失败', showAlert);
+        showError(
+          error instanceof Error ? error.message : 'Webhook 设置失败',
+          showAlert
+        );
         throw error;
       }
     });
@@ -15978,20 +15995,31 @@ const TelegramConfigComponent = ({
         const response = await fetch('/api/admin/telegram', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'test', config: buildConfig(), testChatId: testChatId.trim() }),
+          body: JSON.stringify({
+            action: 'test',
+            config: buildConfig(),
+            testChatId: testChatId.trim(),
+          }),
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.error || '发送失败');
         showSuccess('测试消息发送成功', showAlert);
       } catch (error) {
-        showError(error instanceof Error ? error.message : '发送失败', showAlert);
+        showError(
+          error instanceof Error ? error.message : '发送失败',
+          showAlert
+        );
         throw error;
       }
     });
   };
 
   const webhookUrl = webhookSecret
-    ? `${typeof window !== 'undefined' ? window.location.origin : ''}/api/telegram/webhook/${webhookSecret === '******' ? '<secret>' : webhookSecret}`
+    ? `${
+        typeof window !== 'undefined' ? window.location.origin : ''
+      }/api/telegram/webhook/${
+        webhookSecret === '******' ? '<secret>' : webhookSecret
+      }`
     : '';
 
   return (
@@ -16002,7 +16030,10 @@ const TelegramConfigComponent = ({
         </h3>
         <div className='text-sm text-sky-800 dark:text-sky-200 space-y-1'>
           <p>• 支持用户绑定 Telegram、快捷确认登录和站内通知推送</p>
-          <p>• 开启 Telegram 注册后，用户可在 Bot 中发送 /register 用户名 密码 注册账号</p>
+          <p>
+            • 开启 Telegram 注册后，用户可在 Bot 中发送 /register 用户名 密码
+            注册账号
+          </p>
           <p>• Webhook 地址需在 Telegram Bot API 中手动设置</p>
           <p>• Bot Token 和 Webhook Secret 仅服务端保存，不会暴露给前端</p>
         </div>
@@ -16011,47 +16042,113 @@ const TelegramConfigComponent = ({
       <div className='space-y-4'>
         <div className='flex items-center justify-between py-3 border-b border-gray-200 dark:border-gray-700'>
           <div>
-            <h3 className='text-sm font-medium text-gray-900 dark:text-white'>启用 Telegram Bot</h3>
-            <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>开启后显示绑定与 Telegram 登录入口</p>
+            <h3 className='text-sm font-medium text-gray-900 dark:text-white'>
+              启用 Telegram Bot
+            </h3>
+            <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
+              开启后显示绑定与 Telegram 登录入口
+            </p>
           </div>
           <button
             onClick={() => setEnabled(!enabled)}
-            className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${enabled ? 'bg-blue-600' : 'bg-gray-200 dark:bg-gray-700'}`}
+            className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+              enabled ? 'bg-blue-600' : 'bg-gray-200 dark:bg-gray-700'
+            }`}
           >
-            <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${enabled ? 'translate-x-6' : 'translate-x-1'}`} />
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                enabled ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
           </button>
         </div>
 
         <div className='grid grid-cols-1 sm:grid-cols-2 gap-4'>
           <div>
-            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>Bot Token *</label>
-            <input type='password' value={botToken} onChange={(e) => setBotToken(e.target.value)} placeholder='123456:ABC...' className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white' />
+            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>
+              Bot Token *
+            </label>
+            <input
+              type='password'
+              value={botToken}
+              onChange={(e) => setBotToken(e.target.value)}
+              placeholder='123456:ABC...'
+              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white'
+            />
           </div>
           <div>
-            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>Bot 用户名 *</label>
-            <input type='text' value={botUsername} onChange={(e) => setBotUsername(e.target.value)} placeholder='your_bot' className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white' />
+            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>
+              Bot 用户名 *
+            </label>
+            <input
+              type='text'
+              value={botUsername}
+              onChange={(e) => setBotUsername(e.target.value)}
+              placeholder='your_bot'
+              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white'
+            />
           </div>
         </div>
 
         <div>
-          <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>Webhook Secret</label>
-          <input type='password' value={webhookSecret} onChange={(e) => setWebhookSecret(e.target.value)} placeholder='建议填写随机长字符串' className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white' />
-          {webhookUrl && <p className='mt-2 break-all text-xs text-gray-500 dark:text-gray-400'>Webhook URL：{webhookUrl}</p>}
+          <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>
+            Webhook Secret
+          </label>
+          <input
+            type='password'
+            value={webhookSecret}
+            onChange={(e) => setWebhookSecret(e.target.value)}
+            placeholder='建议填写随机长字符串'
+            className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white'
+          />
+          {webhookUrl && (
+            <p className='mt-2 break-all text-xs text-gray-500 dark:text-gray-400'>
+              Webhook URL：{webhookUrl}
+            </p>
+          )}
           <div className='mt-3 flex flex-col gap-2 sm:flex-row'>
-            <button onClick={handleSetWebhook} disabled={isLoading('setTelegramWebhook')} className={`w-full sm:w-auto ${buttonStyles.primary}`}>{isLoading('setTelegramWebhook') ? '设置中...' : '一键设置 Webhook'}</button>
+            <button
+              onClick={handleSetWebhook}
+              disabled={isLoading('setTelegramWebhook')}
+              className={`w-full sm:w-auto ${buttonStyles.primary}`}
+            >
+              {isLoading('setTelegramWebhook')
+                ? '设置中...'
+                : '一键设置 Webhook'}
+            </button>
           </div>
         </div>
 
         <div className='grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-lg border border-gray-200 p-4 dark:border-gray-700'>
           <div>
-            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>系统代理</label>
-            <input type='text' value={apiProxy} onChange={(e) => setApiProxy(e.target.value)} placeholder='http://127.0.0.1:7890' className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white' />
-            <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>Node 部署可用；Cloudflare/Edge 环境会忽略。</p>
+            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>
+              系统代理
+            </label>
+            <input
+              type='text'
+              value={apiProxy}
+              onChange={(e) => setApiProxy(e.target.value)}
+              placeholder='http://127.0.0.1:7890'
+              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white'
+            />
+            <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+              Node 部署可用；Cloudflare/Edge 环境会忽略。
+            </p>
           </div>
           <div>
-            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>反代 Base URL</label>
-            <input type='text' value={apiBaseUrl} onChange={(e) => setApiBaseUrl(e.target.value)} placeholder='https://telegram-api.example.com' className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white' />
-            <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>用于替换 https://api.telegram.org。</p>
+            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>
+              反代 Base URL
+            </label>
+            <input
+              type='text'
+              value={apiBaseUrl}
+              onChange={(e) => setApiBaseUrl(e.target.value)}
+              placeholder='https://telegram-api.example.com'
+              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white'
+            />
+            <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+              用于替换 https://api.telegram.org。
+            </p>
           </div>
         </div>
 
@@ -16060,26 +16157,61 @@ const TelegramConfigComponent = ({
             ['允许绑定', bindingEnabled, setBindingEnabled],
             ['允许 Telegram 注册', registrationEnabled, setRegistrationEnabled],
             ['允许 Telegram 登录', loginEnabled, setLoginEnabled],
-            ['启用 Telegram 通知', notificationsEnabled, setNotificationsEnabled],
-            ['新绑定默认开启通知', defaultNotifications, setDefaultNotifications],
+            [
+              '启用 Telegram 通知',
+              notificationsEnabled,
+              setNotificationsEnabled,
+            ],
+            [
+              '新绑定默认开启通知',
+              defaultNotifications,
+              setDefaultNotifications,
+            ],
           ].map(([label, value, setter]) => (
-            <label key={label as string} className='flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300'>
-              <input type='checkbox' checked={value as boolean} onChange={(e) => (setter as (value: boolean) => void)(e.target.checked)} />
+            <label
+              key={label as string}
+              className='flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300'
+            >
+              <input
+                type='checkbox'
+                checked={value as boolean}
+                onChange={(e) =>
+                  (setter as (value: boolean) => void)(e.target.checked)
+                }
+              />
               {label as string}
             </label>
           ))}
         </div>
 
         <div className='rounded-lg border border-gray-200 p-4 dark:border-gray-700'>
-          <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>测试 Chat ID</label>
+          <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1'>
+            测试 Chat ID
+          </label>
           <div className='flex flex-col gap-2 sm:flex-row'>
-            <input type='text' value={testChatId} onChange={(e) => setTestChatId(e.target.value)} placeholder='用户或群组 chat_id' className='min-w-0 flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white' />
-            <button onClick={handleTest} disabled={isLoading('testTelegram')} className={`w-full shrink-0 sm:w-auto ${buttonStyles.primary}`}>{isLoading('testTelegram') ? '发送中...' : '测试'}</button>
+            <input
+              type='text'
+              value={testChatId}
+              onChange={(e) => setTestChatId(e.target.value)}
+              placeholder='用户或群组 chat_id'
+              className='min-w-0 flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white'
+            />
+            <button
+              onClick={handleTest}
+              disabled={isLoading('testTelegram')}
+              className={`w-full shrink-0 sm:w-auto ${buttonStyles.primary}`}
+            >
+              {isLoading('testTelegram') ? '发送中...' : '测试'}
+            </button>
           </div>
         </div>
 
         <div className='flex justify-end'>
-          <button onClick={handleSave} disabled={isLoading('saveTelegram')} className={buttonStyles.success}>
+          <button
+            onClick={handleSave}
+            disabled={isLoading('saveTelegram')}
+            className={buttonStyles.success}
+          >
             {isLoading('saveTelegram') ? '保存中...' : '保存配置'}
           </button>
         </div>
@@ -16836,8 +16968,8 @@ const AIConfigComponent = ({
   // 联网搜索配置
   const [enableWebSearch, setEnableWebSearch] = useState(false);
   const [webSearchProvider, setWebSearchProvider] = useState<
-    'tavily' | 'serper' | 'serpapi' | 'bing'
-  >('tavily');
+    'parallel' | 'tavily' | 'serper' | 'serpapi' | 'bing'
+  >('parallel');
   const [tavilyApiKey, setTavilyApiKey] = useState('');
   const [serperApiKey, setSerperApiKey] = useState('');
   const [serpApiKey, setSerpApiKey] = useState('');
@@ -16885,7 +17017,7 @@ const AIConfigComponent = ({
       setCustomModel(config.AIConfig.CustomModel || '');
       setDecisionCustomModel(config.AIConfig.DecisionCustomModel || '');
       setEnableWebSearch(config.AIConfig.EnableWebSearch || false);
-      setWebSearchProvider(config.AIConfig.WebSearchProvider || 'tavily');
+      setWebSearchProvider(getWebSearchProvider(config.AIConfig));
       setTavilyApiKey(config.AIConfig.TavilyApiKey || '');
       setSerperApiKey(config.AIConfig.SerperApiKey || '');
       setSerpApiKey(config.AIConfig.SerpApiKey || '');
@@ -17081,248 +17213,260 @@ const AIConfigComponent = ({
       {/* 旧版 AI模型配置（仅旧版显示） */}
       {!enableNewMode && (
         <>
-      <div className='space-y-4'>
-        <h3 className='text-base font-semibold text-gray-900 dark:text-gray-100'>
-          AI模型配置
-        </h3>
-        <p className='text-sm text-gray-500 dark:text-gray-400'>
-          请配置兼容OpenAI格式的API
-        </p>
-        <div className='space-y-4 p-4 bg-gray-50 dark:bg-gray-800/50 rounded-lg'>
-          <h4 className='text-sm font-semibold text-gray-900 dark:text-gray-100'>
-            自定义 API 配置
-          </h4>
-          <div>
-            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-              API Key <span className='text-red-500'>*</span>
-            </label>
-            <input
-              type='password'
-              value={customApiKey}
-              onChange={(e) => setCustomApiKey(e.target.value)}
-              placeholder='your-api-key'
-              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-            />
-          </div>
-          <div>
-            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-              Base URL <span className='text-red-500'>*</span>
-            </label>
-            <input
-              type='text'
-              value={customBaseURL}
-              onChange={(e) => setCustomBaseURL(e.target.value)}
-              placeholder='https://your-api.example.com/v1'
-              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-            />
-          </div>
-          <div>
-            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-              模型名称 <span className='text-red-500'>*</span>
-            </label>
-            <input
-              type='text'
-              value={customModel}
-              onChange={(e) => setCustomModel(e.target.value)}
-              placeholder='model-name'
-              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* 旧版 决策模型配置（仅旧版显示） */}
-      <div className='space-y-4 p-4 border border-gray-200 dark:border-gray-700 rounded-lg'>
-        <div>
-          <h4 className='text-sm font-semibold text-gray-900 dark:text-gray-100'>
-            AI决策模型配置
-          </h4>
-          <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
-            使用AI智能判断是否需要联网搜索、豆瓣或TMDB数据,并优化搜索关键词(复用主模型的API配置)
-          </p>
-        </div>
-
-        <div className='space-y-3 p-3 bg-purple-50/50 dark:bg-purple-900/10 rounded-lg'>
-          <div>
-            <label className='block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1'>
-              决策模型名称
-            </label>
-            <input
-              type='text'
-              value={decisionCustomModel}
-              onChange={(e) => setDecisionCustomModel(e.target.value)}
-              placeholder='gpt-4o-mini (建议使用成本较低的小模型)'
-              className='w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-            />
-            <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
-              留空则使用传统关键词匹配方式,不进行AI决策
+          <div className='space-y-4'>
+            <h3 className='text-base font-semibold text-gray-900 dark:text-gray-100'>
+              AI模型配置
+            </h3>
+            <p className='text-sm text-gray-500 dark:text-gray-400'>
+              请配置兼容OpenAI格式的API
             </p>
+            <div className='space-y-4 p-4 bg-gray-50 dark:bg-gray-800/50 rounded-lg'>
+              <h4 className='text-sm font-semibold text-gray-900 dark:text-gray-100'>
+                自定义 API 配置
+              </h4>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  API Key <span className='text-red-500'>*</span>
+                </label>
+                <input
+                  type='password'
+                  value={customApiKey}
+                  onChange={(e) => setCustomApiKey(e.target.value)}
+                  placeholder='your-api-key'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  Base URL <span className='text-red-500'>*</span>
+                </label>
+                <input
+                  type='text'
+                  value={customBaseURL}
+                  onChange={(e) => setCustomBaseURL(e.target.value)}
+                  placeholder='https://your-api.example.com/v1'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  模型名称 <span className='text-red-500'>*</span>
+                </label>
+                <input
+                  type='text'
+                  value={customModel}
+                  onChange={(e) => setCustomModel(e.target.value)}
+                  placeholder='model-name'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+            </div>
           </div>
-        </div>
 
-        <div className='bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3'>
-          <p className='text-xs text-blue-700 dark:text-blue-400'>
-            💡 <strong>提示:</strong>{' '}
-            决策模型用于智能判断是否需要调用各个数据源,建议使用成本较低的小模型(如
-            gpt-4o-mini)。会复用主模型的API Key和Base URL配置。
-          </p>
-        </div>
-      </div>
-      </>
+          {/* 旧版 决策模型配置（仅旧版显示） */}
+          <div className='space-y-4 p-4 border border-gray-200 dark:border-gray-700 rounded-lg'>
+            <div>
+              <h4 className='text-sm font-semibold text-gray-900 dark:text-gray-100'>
+                AI决策模型配置
+              </h4>
+              <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
+                使用AI智能判断是否需要联网搜索、豆瓣或TMDB数据,并优化搜索关键词(复用主模型的API配置)
+              </p>
+            </div>
+
+            <div className='space-y-3 p-3 bg-purple-50/50 dark:bg-purple-900/10 rounded-lg'>
+              <div>
+                <label className='block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1'>
+                  决策模型名称
+                </label>
+                <input
+                  type='text'
+                  value={decisionCustomModel}
+                  onChange={(e) => setDecisionCustomModel(e.target.value)}
+                  placeholder='gpt-4o-mini (建议使用成本较低的小模型)'
+                  className='w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+                <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
+                  留空则使用传统关键词匹配方式,不进行AI决策
+                </p>
+              </div>
+            </div>
+
+            <div className='bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3'>
+              <p className='text-xs text-blue-700 dark:text-blue-400'>
+                💡 <strong>提示:</strong>{' '}
+                决策模型用于智能判断是否需要调用各个数据源,建议使用成本较低的小模型(如
+                gpt-4o-mini)。会复用主模型的API Key和Base URL配置。
+              </p>
+            </div>
+          </div>
+        </>
       )}
 
       {/* 新版 调用配置（仅新版显示） */}
       {enableNewMode && (
-      <div className='space-y-4 p-4 border border-gray-200 dark:border-gray-700 rounded-lg'>
-        <div>
-          <h4 className='text-sm font-semibold text-gray-900 dark:text-gray-100'>
-            新版调用配置
-          </h4>
-          <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
-            由模型自主决定是否调用相关工具
-          </p>
-        </div>
-
-        <div>
-          <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-            调用协议
-          </label>
-          <select
-            value={newProtocol}
-            onChange={(e) => setNewProtocol(e.target.value as any)}
-            className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-          >
-            <option value='openai-completions'>OpenAI 普通协议 (chat/completions)</option>
-            <option value='openai-responses'>OpenAI Response 协议 (/responses)</option>
-            <option value='claude'>Claude Messages 协议 (/v1/messages)</option>
-          </select>
-        </div>
-
-        <div>
-          <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-            最大上下文Token数
-          </label>
-          <input
-            type='number'
-            min='1024'
-            step='1024'
-            value={maxContext}
-            onChange={(e) => setMaxContext(parseInt(e.target.value) || 131072)}
-            className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-          />
-          <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
-            上下文窗口 token 上限，默认 131072（128k）
-          </p>
-        </div>
-
-        <div>
-          <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-            上下文压缩触发阈值 (%)
-          </label>
-          <input
-            type='number'
-            min='0'
-            max='100'
-            step='1'
-            value={compressThreshold}
-            onChange={(e) => setCompressThreshold(parseInt(e.target.value) || 0)}
-            className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-          />
-          <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
-            超出后调用 LLM 将较早的工具调用摘要化并丢弃工具消息；0=关闭压缩
-          </p>
-        </div>
-
-        {(newProtocol === 'openai-completions' || newProtocol === 'openai-responses') && (
-          <div className='space-y-3 p-3 bg-purple-50/50 dark:bg-purple-900/10 rounded-lg'>
-            <div>
-              <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-                OpenAI API Key
-              </label>
-              <input
-                type='password'
-                value={openaiApiKey}
-                onChange={(e) => setOpenaiApiKey(e.target.value)}
-                placeholder='sk-...'
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-              />
-            </div>
-            <div>
-              <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-                OpenAI Base URL
-              </label>
-              <input
-                type='text'
-                value={openaiBaseURL}
-                onChange={(e) => setOpenaiBaseURL(e.target.value)}
-                placeholder='https://api.openai.com'
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-              />
-            </div>
-            <div>
-              <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-                OpenAI 模型
-              </label>
-              <input
-                type='text'
-                value={openaiModel}
-                onChange={(e) => setOpenaiModel(e.target.value)}
-                placeholder='gpt-4o-mini'
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-              />
-            </div>
+        <div className='space-y-4 p-4 border border-gray-200 dark:border-gray-700 rounded-lg'>
+          <div>
+            <h4 className='text-sm font-semibold text-gray-900 dark:text-gray-100'>
+              新版调用配置
+            </h4>
+            <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
+              由模型自主决定是否调用相关工具
+            </p>
           </div>
-        )}
 
-        {newProtocol === 'claude' && (
-          <div className='space-y-3 p-3 bg-purple-50/50 dark:bg-purple-900/10 rounded-lg'>
-            <div>
-              <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-                Claude API Key
-              </label>
-              <input
-                type='password'
-                value={claudeApiKey}
-                onChange={(e) => setClaudeApiKey(e.target.value)}
-                placeholder='sk-ant-...'
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-              />
-            </div>
-            <div>
-              <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-                Claude Base URL
-              </label>
-              <input
-                type='text'
-                value={claudeBaseURL}
-                onChange={(e) => setClaudeBaseURL(e.target.value)}
-                placeholder='https://api.anthropic.com'
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-              />
-            </div>
-            <div>
-              <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
-                Claude 模型
-              </label>
-              <input
-                type='text'
-                value={claudeModel}
-                onChange={(e) => setClaudeModel(e.target.value)}
-                placeholder='claude-sonnet-4-6'
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
-              />
-            </div>
+          <div>
+            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+              调用协议
+            </label>
+            <select
+              value={newProtocol}
+              onChange={(e) => setNewProtocol(e.target.value as any)}
+              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+            >
+              <option value='openai-completions'>
+                OpenAI 普通协议 (chat/completions)
+              </option>
+              <option value='openai-responses'>
+                OpenAI Response 协议 (/responses)
+              </option>
+              <option value='claude'>
+                Claude Messages 协议 (/v1/messages)
+              </option>
+            </select>
           </div>
-        )}
 
-        <div className='bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3'>
-          <p className='text-xs text-blue-700 dark:text-blue-400'>
-            💡 <strong>提示:</strong> 由模型自主决定是否调用相关工具。
-            需在站点设置中配置 TMDB API Key（TMDB 工具）、
-            在下方「启用联网搜索」中配置对应搜索服务 API Key（联网搜索工具）。豆瓣工具始终可用。
-          </p>
+          <div>
+            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+              最大上下文Token数
+            </label>
+            <input
+              type='number'
+              min='1024'
+              step='1024'
+              value={maxContext}
+              onChange={(e) =>
+                setMaxContext(parseInt(e.target.value) || 131072)
+              }
+              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+            />
+            <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
+              上下文窗口 token 上限，默认 131072（128k）
+            </p>
+          </div>
+
+          <div>
+            <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+              上下文压缩触发阈值 (%)
+            </label>
+            <input
+              type='number'
+              min='0'
+              max='100'
+              step='1'
+              value={compressThreshold}
+              onChange={(e) =>
+                setCompressThreshold(parseInt(e.target.value) || 0)
+              }
+              className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+            />
+            <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
+              超出后调用 LLM 将较早的工具调用摘要化并丢弃工具消息；0=关闭压缩
+            </p>
+          </div>
+
+          {(newProtocol === 'openai-completions' ||
+            newProtocol === 'openai-responses') && (
+            <div className='space-y-3 p-3 bg-purple-50/50 dark:bg-purple-900/10 rounded-lg'>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  OpenAI API Key
+                </label>
+                <input
+                  type='password'
+                  value={openaiApiKey}
+                  onChange={(e) => setOpenaiApiKey(e.target.value)}
+                  placeholder='sk-...'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  OpenAI Base URL
+                </label>
+                <input
+                  type='text'
+                  value={openaiBaseURL}
+                  onChange={(e) => setOpenaiBaseURL(e.target.value)}
+                  placeholder='https://api.openai.com'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  OpenAI 模型
+                </label>
+                <input
+                  type='text'
+                  value={openaiModel}
+                  onChange={(e) => setOpenaiModel(e.target.value)}
+                  placeholder='gpt-4o-mini'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+            </div>
+          )}
+
+          {newProtocol === 'claude' && (
+            <div className='space-y-3 p-3 bg-purple-50/50 dark:bg-purple-900/10 rounded-lg'>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  Claude API Key
+                </label>
+                <input
+                  type='password'
+                  value={claudeApiKey}
+                  onChange={(e) => setClaudeApiKey(e.target.value)}
+                  placeholder='sk-ant-...'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  Claude Base URL
+                </label>
+                <input
+                  type='text'
+                  value={claudeBaseURL}
+                  onChange={(e) => setClaudeBaseURL(e.target.value)}
+                  placeholder='https://api.anthropic.com'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+              <div>
+                <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
+                  Claude 模型
+                </label>
+                <input
+                  type='text'
+                  value={claudeModel}
+                  onChange={(e) => setClaudeModel(e.target.value)}
+                  placeholder='claude-sonnet-4-6'
+                  className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
+                />
+              </div>
+            </div>
+          )}
+
+          <div className='bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3'>
+            <p className='text-xs text-blue-700 dark:text-blue-400'>
+              💡 <strong>提示:</strong> 由模型自主决定是否调用相关工具。
+              需在站点设置中配置 TMDB API Key（TMDB 工具）、
+              在下方「启用联网搜索」中配置对应搜索服务 API
+              Key（联网搜索工具）。豆瓣工具始终可用。
+            </p>
+          </div>
         </div>
-      </div>
       )}
 
       {/* 联网搜索配置 */}
@@ -17358,12 +17502,23 @@ const AIConfigComponent = ({
                 onChange={(e) => setWebSearchProvider(e.target.value as any)}
                 className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100'
               >
-                <option value='tavily'>Tavily (推荐)</option>
+                <option value='parallel'>
+                  Parallel Search MCP（免费，无需 API Key）
+                </option>
+                <option value='tavily'>Tavily</option>
                 <option value='serper'>Serper.dev</option>
                 <option value='serpapi'>SerpAPI</option>
                 <option value='bing'>Bing RSS（免费，无需 API Key）</option>
               </select>
             </div>
+
+            {webSearchProvider === 'parallel' && (
+              <p className='text-xs text-gray-500 dark:text-gray-400'>
+                使用 Parallel Search MCP 搜索（Fast
+                模式）并提取网页内容，无需注册或 API
+                Key。搜索词和抓取链接会发送至 Parallel。
+              </p>
+            )}
 
             {webSearchProvider === 'tavily' && (
               <div>
@@ -18140,11 +18295,12 @@ const LiveSourceConfig = ({
         }
 
         // 刷新成功后重新获取配置
+        const data = await response.json();
         await refreshConfig();
         showAlert({
           type: 'success',
           title: '刷新成功',
-          message: '直播源已刷新',
+          message: data.message || '直播源已刷新',
           timer: 2000,
         });
       } catch (err) {
@@ -18252,6 +18408,11 @@ const LiveSourceConfig = ({
         </td>
         <td className='px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-gray-100'>
           {liveSource.name}
+          {liveSource.tvbox && (
+            <span className='ml-2 text-xs text-blue-600 dark:text-blue-400'>
+              TVBox
+            </span>
+          )}
         </td>
         <td className='px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-gray-100'>
           {liveSource.key}
@@ -18327,7 +18488,7 @@ const LiveSourceConfig = ({
           >
             {!liveSource.disabled ? '禁用' : '启用'}
           </button>
-          {liveSource.from !== 'config' && (
+          {!liveSource.tvbox && liveSource.from !== 'config' && (
             <>
               <button
                 onClick={() => setEditingLiveSource(liveSource)}
@@ -18401,11 +18562,30 @@ const LiveSourceConfig = ({
             </button>
           </div>
         </div>
-        <div className='flex items-center justify-between'>
+        <div className='flex flex-wrap items-center justify-between gap-2'>
           <h4 className='text-sm font-medium text-gray-700 dark:text-gray-300'>
             直播源列表
           </h4>
-          <div className='flex items-center space-x-2'>
+          <div className='flex flex-wrap items-center gap-2'>
+            <button
+              onClick={() =>
+                withLoading('syncTVBoxLives', () =>
+                  callLiveSourceApi({ action: 'sync-tvbox' })
+                ).catch(() => undefined)
+              }
+              disabled={
+                !config.TVBoxBridgeConfig?.Enabled ||
+                isLoading('syncTVBoxLives')
+              }
+              className={`px-3 py-1.5 text-sm ${
+                !config.TVBoxBridgeConfig?.Enabled ||
+                isLoading('syncTVBoxLives')
+                  ? buttonStyles.disabled
+                  : buttonStyles.primary
+              }`}
+            >
+              {isLoading('syncTVBoxLives') ? '读取中...' : '读取 TVBox 直播源'}
+            </button>
             <button
               onClick={handleRefreshLiveSources}
               disabled={isRefreshing || isLoading('refreshLiveSources')}
@@ -19237,9 +19417,11 @@ function AdminPageClient() {
   const [role, setRole] = useState<'owner' | 'admin' | null>(null);
   const [showResetConfigModal, setShowResetConfigModal] = useState(false);
   const [expandedTabs, setExpandedTabs] = useState<{ [key: string]: boolean }>({
+    viewingSources: false,
     userConfig: false,
     videoSource: false,
     sourceScriptLab: false,
+    tvboxBridge: false,
     musicConfig: false,
     mediaLibrary: false,
     openListConfig: false,
@@ -19273,7 +19455,7 @@ function AdminPageClient() {
   // PC 侧边栏中分组的展开状态
   const [expandedGroups, setExpandedGroups] = useState<{
     [key: string]: boolean;
-  }>({ mediaLibrary: true });
+  }>({ viewingSources: true, mediaLibrary: true });
 
   // 获取管理员配置
   // showLoading 用于控制是否在请求期间显示整体加载骨架。
@@ -19521,13 +19703,53 @@ function AdminPageClient() {
   const navIconClass = 'text-gray-600 dark:text-gray-400';
   const navItems: AdminNavItem[] = [
     {
-      key: 'configFile',
-      title: '配置文件',
-      ownerOnly: true,
-      icon: <FileText size={20} className={navIconClass} />,
-      render: () => (
-        <ConfigFileComponent config={config} refreshConfig={fetchConfig} />
-      ),
+      key: 'viewingSources',
+      title: '观影源配置',
+      icon: <Video size={20} className={navIconClass} />,
+      children: [
+        {
+          key: 'configFile',
+          title: '配置文件',
+          ownerOnly: true,
+          icon: <FileText size={20} className={navIconClass} />,
+          render: () => (
+            <ConfigFileComponent config={config} refreshConfig={fetchConfig} />
+          ),
+        },
+        {
+          key: 'videoSource',
+          title: '视频源配置',
+          icon: <Video size={20} className={navIconClass} />,
+          render: () => (
+            <VideoSourceConfig config={config} refreshConfig={fetchConfig} />
+          ),
+        },
+        {
+          key: 'sourceScriptLab',
+          title: '视频源脚本',
+          icon: <Bot size={20} className={navIconClass} />,
+          render: () => <VideoSourceScriptLab />,
+        },
+        {
+          key: 'tvboxBridge',
+          title: 'TVBox 桥接',
+          icon: <Server size={20} className={navIconClass} />,
+          render: () => (
+            <TVBoxBridgeAdminComponent
+              config={config}
+              refreshConfig={fetchConfig}
+            />
+          ),
+        },
+        {
+          key: 'liveSource',
+          title: '电视直播源配置',
+          icon: <Tv size={20} className={navIconClass} />,
+          render: () => (
+            <LiveSourceConfig config={config} refreshConfig={fetchConfig} />
+          ),
+        },
+      ],
     },
     {
       key: 'siteConfig',
@@ -19577,65 +19799,11 @@ function AdminPageClient() {
       ),
     },
     {
-      key: 'videoSource',
-      title: '视频源配置',
-      icon: <Video size={20} className={navIconClass} />,
-      render: () => (
-        <VideoSourceConfig config={config} refreshConfig={fetchConfig} />
-      ),
-    },
-    {
-      key: 'sourceScriptLab',
-      title: '视频源脚本',
-      icon: <Bot size={20} className={navIconClass} />,
-      render: () => <VideoSourceScriptLab />,
-    },
-    {
-      key: 'musicConfig',
-      title: '音乐配置',
-      icon: (
-        <svg
-          width='20'
-          height='20'
-          viewBox='0 0 24 24'
-          fill='none'
-          stroke='currentColor'
-          strokeWidth='2'
-          strokeLinecap='round'
-          strokeLinejoin='round'
-          className={navIconClass}
-        >
-          <path d='M9 18V5l12-2v13' />
-          <circle cx='6' cy='18' r='3' />
-          <circle cx='18' cy='16' r='3' />
-        </svg>
-      ),
-      render: () => (
-        <MusicConfigComponent config={config} refreshConfig={fetchConfig} />
-      ),
-    },
-    {
       key: 'suwayomiConfig',
       title: '漫画配置',
       icon: <BookOpen size={20} className={navIconClass} />,
       render: () => (
         <SuwayomiConfigComponent config={config} refreshConfig={fetchConfig} />
-      ),
-    },
-    {
-      key: 'opdsConfig',
-      title: '电子书配置',
-      icon: <BookMarked size={20} className={navIconClass} />,
-      render: () => (
-        <OPDSConfigComponent config={config} refreshConfig={fetchConfig} />
-      ),
-    },
-    {
-      key: 'liveSource',
-      title: '电视直播源配置',
-      icon: <Tv size={20} className={navIconClass} />,
-      render: () => (
-        <LiveSourceConfig config={config} refreshConfig={fetchConfig} />
       ),
     },
     {
@@ -19662,14 +19830,6 @@ function AdminPageClient() {
               config={config}
               refreshConfig={fetchConfig}
             />
-          ),
-        },
-        {
-          key: 'embyConfig',
-          title: 'Emby 媒体库',
-          icon: <FolderOpen size={20} className={navIconClass} />,
-          render: () => (
-            <EmbyConfigComponent config={config} refreshConfig={fetchConfig} />
           ),
         },
         {
@@ -19782,9 +19942,18 @@ function AdminPageClient() {
     },
   ];
 
+  const visibleNavItems = navItems
+    .filter((item) => !item.ownerOnly || role === 'owner')
+    .map((item) => ({
+      ...item,
+      children: item.children?.filter(
+        (child) => !child.ownerOnly || role === 'owner'
+      ),
+    }));
+
   // 根据 key 查找区块（含分组子项）
   const findNavItem = (key: string): AdminNavItem | undefined => {
-    for (const it of navItems) {
+    for (const it of visibleNavItems) {
       if (it.key === key) return it;
       const child = it.children?.find((c) => c.key === key);
       if (child) return child;
@@ -19792,8 +19961,8 @@ function AdminPageClient() {
     return undefined;
   };
 
-  const visibleNavItems = navItems.filter(
-    (it) => !it.ownerOnly || role === 'owner'
+  const viewingSourcesItem = visibleNavItems.find(
+    (item) => item.key === 'viewingSources'
   );
   const activeItem = findNavItem(activeKey);
 
@@ -19946,429 +20115,358 @@ function AdminPageClient() {
 
           {/* 移动端 / 窄屏：保留原有手风琴 */}
           <div className='lg:hidden'>
-          {/* 配置文件标签 - 仅站长可见 */}
-          {role === 'owner' && (
+            {/* 观影源配置大类 */}
             <CollapsibleTab
-              title='配置文件'
-              icon={
-                <FileText
-                  size={20}
-                  className='text-gray-600 dark:text-gray-400'
-                />
-              }
-              isExpanded={expandedTabs.configFile}
-              onToggle={() => toggleTab('configFile')}
-            >
-              <ConfigFileComponent
-                config={config}
-                refreshConfig={fetchConfig}
-              />
-            </CollapsibleTab>
-          )}
-
-          {/* 站点配置标签 */}
-          <CollapsibleTab
-            title='站点配置'
-            icon={
-              <Settings
-                size={20}
-                className='text-gray-600 dark:text-gray-400'
-              />
-            }
-            isExpanded={expandedTabs.siteConfig}
-            onToggle={() => toggleTab('siteConfig')}
-          >
-            <SiteConfigComponent config={config} refreshConfig={fetchConfig} />
-          </CollapsibleTab>
-
-          {/* 注册配置标签 */}
-          <CollapsibleTab
-            title='注册配置'
-            icon={
-              <UserPlus
-                size={20}
-                className='text-gray-600 dark:text-gray-400'
-              />
-            }
-            isExpanded={expandedTabs.registrationConfig}
-            onToggle={() => toggleTab('registrationConfig')}
-          >
-            <RegistrationConfigComponent
-              config={config}
-              refreshConfig={fetchConfig}
-            />
-          </CollapsibleTab>
-
-          {/* 个性化配置标签 */}
-          <CollapsibleTab
-            title='个性化配置'
-            icon={
-              <Palette size={20} className='text-gray-600 dark:text-gray-400' />
-            }
-            isExpanded={expandedTabs.themeConfig}
-            onToggle={() => toggleTab('themeConfig')}
-          >
-            <ThemeConfigComponent config={config} refreshConfig={fetchConfig} />
-          </CollapsibleTab>
-
-          <div className='space-y-4'>
-            {/* 用户管理标签 */}
-            <CollapsibleTab
-              title='用户管理'
-              icon={
-                <Users size={20} className='text-gray-600 dark:text-gray-400' />
-              }
-              isExpanded={expandedTabs.userConfig}
-              onToggle={() => toggleTab('userConfig')}
-            >
-              <UserConfig
-                config={config}
-                role={role}
-                refreshConfig={refreshConfigAndUsers}
-                usersV2={usersV2}
-                userPage={userPage}
-                userTotalPages={userTotalPages}
-                userTotal={userTotal}
-                fetchUsersV2={fetchUsersV2}
-                userListLoading={userListLoading}
-                userSearch={userSearch}
-                setUserSearch={setUserSearch}
-              />
-            </CollapsibleTab>
-
-            {/* 视频源配置标签 */}
-            <CollapsibleTab
-              title='视频源配置'
-              icon={
-                <Video size={20} className='text-gray-600 dark:text-gray-400' />
-              }
-              isExpanded={expandedTabs.videoSource}
-              onToggle={() => toggleTab('videoSource')}
-            >
-              <VideoSourceConfig config={config} refreshConfig={fetchConfig} />
-            </CollapsibleTab>
-
-            <CollapsibleTab
-              title='视频源脚本'
-              icon={
-                <Bot size={20} className='text-gray-600 dark:text-gray-400' />
-              }
-              isExpanded={expandedTabs.sourceScriptLab}
-              onToggle={() => toggleTab('sourceScriptLab')}
-            >
-              <VideoSourceScriptLab />
-            </CollapsibleTab>
-
-            <CollapsibleTab
-              title='音乐配置'
-              icon={
-                <svg
-                  width='20'
-                  height='20'
-                  viewBox='0 0 24 24'
-                  fill='none'
-                  stroke='currentColor'
-                  strokeWidth='2'
-                  strokeLinecap='round'
-                  strokeLinejoin='round'
-                  className='text-gray-600 dark:text-gray-400'
-                >
-                  <path d='M9 18V5l12-2v13' />
-                  <circle cx='6' cy='18' r='3' />
-                  <circle cx='18' cy='16' r='3' />
-                </svg>
-              }
-              isExpanded={expandedTabs.musicConfig}
-              onToggle={() => toggleTab('musicConfig')}
-            >
-              <MusicConfigComponent
-                config={config}
-                refreshConfig={fetchConfig}
-              />
-            </CollapsibleTab>
-
-            <CollapsibleTab
-              title='漫画配置'
-              icon={
-                <BookOpen
-                  size={20}
-                  className='text-gray-600 dark:text-gray-400'
-                />
-              }
-              isExpanded={expandedTabs.suwayomiConfig}
-              onToggle={() => toggleTab('suwayomiConfig')}
-            >
-              <SuwayomiConfigComponent
-                config={config}
-                refreshConfig={fetchConfig}
-              />
-            </CollapsibleTab>
-
-            <CollapsibleTab
-              title='电子书配置'
-              icon={
-                <BookMarked
-                  size={20}
-                  className='text-gray-600 dark:text-gray-400'
-                />
-              }
-              isExpanded={expandedTabs.opdsConfig}
-              onToggle={() => toggleTab('opdsConfig')}
-            >
-              <OPDSConfigComponent
-                config={config}
-                refreshConfig={fetchConfig}
-              />
-            </CollapsibleTab>
-
-            {/* 电视直播源配置标签 */}
-            <CollapsibleTab
-              title='电视直播源配置'
-              icon={
-                <Tv size={20} className='text-gray-600 dark:text-gray-400' />
-              }
-              isExpanded={expandedTabs.liveSource}
-              onToggle={() => toggleTab('liveSource')}
-            >
-              <LiveSourceConfig config={config} refreshConfig={fetchConfig} />
-            </CollapsibleTab>
-
-            {/* 网络直播配置标签 */}
-            <CollapsibleTab
-              title='网络直播配置'
-              icon={
-                <Globe size={20} className='text-gray-600 dark:text-gray-400' />
-              }
-              isExpanded={expandedTabs.webLive}
-              onToggle={() => toggleTab('webLive')}
-            >
-              <WebLiveConfig config={config} refreshConfig={fetchConfig} />
-            </CollapsibleTab>
-
-            {/* 私人影库大类 */}
-            <CollapsibleTab
-              title='私人影库'
-              icon={
-                <Database
-                  size={20}
-                  className='text-yellow-700 dark:text-yellow-400'
-                />
-              }
-              isExpanded={expandedTabs.mediaLibrary}
-              onToggle={() => toggleTab('mediaLibrary')}
-              isParent={true}
+              title='观影源配置'
+              icon={<Video size={20} className={navIconClass} />}
+              isExpanded={expandedTabs.viewingSources}
+              onToggle={() => toggleTab('viewingSources')}
+              contentClassName='px-0.5 md:px-6 py-4'
             >
               <div className='space-y-4'>
-                {/* Openlist配置子标签 */}
-                <CollapsibleTab
-                  title='Openlist配置'
-                  icon={
-                    <FolderOpen
-                      size={20}
-                      className='text-gray-600 dark:text-gray-400'
-                    />
-                  }
-                  isExpanded={expandedTabs.openListConfig}
-                  onToggle={() => toggleTab('openListConfig')}
-                >
-                  <OpenListConfigComponent
-                    config={config}
-                    refreshConfig={fetchConfig}
-                  />
-                </CollapsibleTab>
-
-                {/* Emby 媒体库子标签 */}
-                <CollapsibleTab
-                  title='Emby 媒体库'
-                  icon={
-                    <FolderOpen
-                      size={20}
-                      className='text-gray-600 dark:text-gray-400'
-                    />
-                  }
-                  isExpanded={expandedTabs.embyConfig}
-                  onToggle={() => toggleTab('embyConfig')}
-                >
-                  <EmbyConfigComponent
-                    config={config}
-                    refreshConfig={fetchConfig}
-                  />
-                </CollapsibleTab>
-
-                {/* 小雅配置子标签 */}
-                <CollapsibleTab
-                  title='小雅配置'
-                  icon={
-                    <FolderOpen
-                      size={20}
-                      className='text-gray-600 dark:text-gray-400'
-                    />
-                  }
-                  isExpanded={expandedTabs.xiaoyaConfig}
-                  onToggle={() => toggleTab('xiaoyaConfig')}
-                >
-                  <XiaoyaConfigComponent
-                    config={config}
-                    refreshConfig={fetchConfig}
-                  />
-                </CollapsibleTab>
-                {/* 求片管理子标签 */}
-                <CollapsibleTab
-                  title='求片管理'
-                  icon={
-                    <Video
-                      size={20}
-                      className='text-gray-600 dark:text-gray-400'
-                    />
-                  }
-                  isExpanded={expandedTabs.movieRequests}
-                  onToggle={() => toggleTab('movieRequests')}
-                >
-                  <MovieRequestsComponent
-                    config={config}
-                    refreshConfig={fetchConfig}
-                  />
-                </CollapsibleTab>
-
-                {/* 追番订阅子标签 */}
-                <CollapsibleTab
-                  title='追番订阅'
-                  icon={
-                    <Cat
-                      size={20}
-                      className='text-gray-600 dark:text-gray-400'
-                    />
-                  }
-                  isExpanded={expandedTabs.animeSubscription}
-                  onToggle={() => toggleTab('animeSubscription')}
-                >
-                  <AnimeSubscriptionComponent
-                    config={config}
-                    refreshConfig={fetchConfig}
-                  />
-                </CollapsibleTab>
-
-                <CollapsibleTab
-                  title='网盘配置'
-                  icon={
-                    <Cloud
-                      size={20}
-                      className='text-gray-600 dark:text-gray-400'
-                    />
-                  }
-                  isExpanded={expandedTabs.netDiskConfig}
-                  onToggle={() => toggleTab('netDiskConfig')}
-                >
-                  <NetDiskConfigComponent
-                    config={config}
-                    refreshConfig={fetchConfig}
-                  />
-                </CollapsibleTab>
+                {viewingSourcesItem?.children?.map((item) => (
+                  <CollapsibleTab
+                    key={item.key}
+                    title={item.title}
+                    icon={item.icon}
+                    isExpanded={expandedTabs[item.key]}
+                    onToggle={() => toggleTab(item.key)}
+                  >
+                    {item.render?.()}
+                  </CollapsibleTab>
+                ))}
               </div>
             </CollapsibleTab>
 
-            {/* AI配置标签 */}
+            {/* 站点配置标签 */}
             <CollapsibleTab
-              title='AI设定'
+              title='站点配置'
               icon={
-                <Bot size={20} className='text-gray-600 dark:text-gray-400' />
-              }
-              isExpanded={expandedTabs.aiConfig}
-              onToggle={() => toggleTab('aiConfig')}
-            >
-              <AIConfigComponent config={config} refreshConfig={fetchConfig} />
-            </CollapsibleTab>
-
-            {/* 邮件配置标签 */}
-            <CollapsibleTab
-              title='邮件配置'
-              icon={
-                <Mail size={20} className='text-gray-600 dark:text-gray-400' />
-              }
-              isExpanded={expandedTabs.emailConfig}
-              onToggle={() => toggleTab('emailConfig')}
-            >
-              <EmailConfigComponent
-                config={config}
-                refreshConfig={fetchConfig}
-              />
-            </CollapsibleTab>
-
-            {/* Telegram Bot 配置标签 */}
-            <CollapsibleTab
-              title='Telegram Bot'
-              icon={
-                <Send size={20} className='text-gray-600 dark:text-gray-400' />
-              }
-              isExpanded={expandedTabs.telegramConfig}
-              onToggle={() => toggleTab('telegramConfig')}
-            >
-              <TelegramConfigComponent
-                config={config}
-                refreshConfig={fetchConfig}
-              />
-            </CollapsibleTab>
-
-            {/* 分类配置标签 */}
-            <CollapsibleTab
-              title='分类配置'
-              icon={
-                <FolderOpen
+                <Settings
                   size={20}
                   className='text-gray-600 dark:text-gray-400'
                 />
               }
-              isExpanded={expandedTabs.categoryConfig}
-              onToggle={() => toggleTab('categoryConfig')}
+              isExpanded={expandedTabs.siteConfig}
+              onToggle={() => toggleTab('siteConfig')}
             >
-              <CategoryConfig config={config} refreshConfig={fetchConfig} />
-            </CollapsibleTab>
-
-            {/* 自定义去广告标签 */}
-            <CollapsibleTab
-              title='自定义去广告'
-              icon={
-                <svg
-                  width='20'
-                  height='20'
-                  viewBox='0 0 24 24'
-                  fill='none'
-                  stroke='currentColor'
-                  strokeWidth='2'
-                  strokeLinecap='round'
-                  strokeLinejoin='round'
-                  className='text-gray-600 dark:text-gray-400'
-                >
-                  <path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z' />
-                  <path d='M8 12h8' />
-                </svg>
-              }
-              isExpanded={expandedTabs.customAdFilter}
-              onToggle={() => toggleTab('customAdFilter')}
-            >
-              <CustomAdFilterConfig
+              <SiteConfigComponent
                 config={config}
                 refreshConfig={fetchConfig}
               />
             </CollapsibleTab>
 
-            {/* 数据迁移标签 - 仅站长可见 */}
-            {role === 'owner' && (
+            {/* 注册配置标签 */}
+            <CollapsibleTab
+              title='注册配置'
+              icon={
+                <UserPlus
+                  size={20}
+                  className='text-gray-600 dark:text-gray-400'
+                />
+              }
+              isExpanded={expandedTabs.registrationConfig}
+              onToggle={() => toggleTab('registrationConfig')}
+            >
+              <RegistrationConfigComponent
+                config={config}
+                refreshConfig={fetchConfig}
+              />
+            </CollapsibleTab>
+
+            {/* 个性化配置标签 */}
+            <CollapsibleTab
+              title='个性化配置'
+              icon={
+                <Palette
+                  size={20}
+                  className='text-gray-600 dark:text-gray-400'
+                />
+              }
+              isExpanded={expandedTabs.themeConfig}
+              onToggle={() => toggleTab('themeConfig')}
+            >
+              <ThemeConfigComponent
+                config={config}
+                refreshConfig={fetchConfig}
+              />
+            </CollapsibleTab>
+
+            <div className='space-y-4'>
+              {/* 用户管理标签 */}
               <CollapsibleTab
-                title='数据迁移'
+                title='用户管理'
                 icon={
-                  <Database
+                  <Users
                     size={20}
                     className='text-gray-600 dark:text-gray-400'
                   />
                 }
-                isExpanded={expandedTabs.dataMigration}
-                onToggle={() => toggleTab('dataMigration')}
+                isExpanded={expandedTabs.userConfig}
+                onToggle={() => toggleTab('userConfig')}
               >
-                <DataMigration onRefreshConfig={refreshConfigAndUsers} />
+                <UserConfig
+                  config={config}
+                  role={role}
+                  refreshConfig={refreshConfigAndUsers}
+                  usersV2={usersV2}
+                  userPage={userPage}
+                  userTotalPages={userTotalPages}
+                  userTotal={userTotal}
+                  fetchUsersV2={fetchUsersV2}
+                  userListLoading={userListLoading}
+                  userSearch={userSearch}
+                  setUserSearch={setUserSearch}
+                />
               </CollapsibleTab>
-            )}
-          </div>
+
+              <CollapsibleTab
+                title='漫画配置'
+                icon={
+                  <BookOpen
+                    size={20}
+                    className='text-gray-600 dark:text-gray-400'
+                  />
+                }
+                isExpanded={expandedTabs.suwayomiConfig}
+                onToggle={() => toggleTab('suwayomiConfig')}
+              >
+                <SuwayomiConfigComponent
+                  config={config}
+                  refreshConfig={fetchConfig}
+                />
+              </CollapsibleTab>
+
+              {/* 网络直播配置标签 */}
+              <CollapsibleTab
+                title='网络直播配置'
+                icon={
+                  <Globe
+                    size={20}
+                    className='text-gray-600 dark:text-gray-400'
+                  />
+                }
+                isExpanded={expandedTabs.webLive}
+                onToggle={() => toggleTab('webLive')}
+              >
+                <WebLiveConfig config={config} refreshConfig={fetchConfig} />
+              </CollapsibleTab>
+
+              {/* 私人影库大类 */}
+              <CollapsibleTab
+                title='私人影库'
+                icon={
+                  <Database
+                    size={20}
+                    className='text-yellow-700 dark:text-yellow-400'
+                  />
+                }
+                isExpanded={expandedTabs.mediaLibrary}
+                onToggle={() => toggleTab('mediaLibrary')}
+                isParent={true}
+              >
+                <div className='space-y-4'>
+                  {/* Openlist配置子标签 */}
+                  <CollapsibleTab
+                    title='Openlist配置'
+                    icon={
+                      <FolderOpen
+                        size={20}
+                        className='text-gray-600 dark:text-gray-400'
+                      />
+                    }
+                    isExpanded={expandedTabs.openListConfig}
+                    onToggle={() => toggleTab('openListConfig')}
+                  >
+                    <OpenListConfigComponent
+                      config={config}
+                      refreshConfig={fetchConfig}
+                    />
+                  </CollapsibleTab>
+
+                  {/* 小雅配置子标签 */}
+                  <CollapsibleTab
+                    title='小雅配置'
+                    icon={
+                      <FolderOpen
+                        size={20}
+                        className='text-gray-600 dark:text-gray-400'
+                      />
+                    }
+                    isExpanded={expandedTabs.xiaoyaConfig}
+                    onToggle={() => toggleTab('xiaoyaConfig')}
+                  >
+                    <XiaoyaConfigComponent
+                      config={config}
+                      refreshConfig={fetchConfig}
+                    />
+                  </CollapsibleTab>
+                  {/* 求片管理子标签 */}
+                  <CollapsibleTab
+                    title='求片管理'
+                    icon={
+                      <Video
+                        size={20}
+                        className='text-gray-600 dark:text-gray-400'
+                      />
+                    }
+                    isExpanded={expandedTabs.movieRequests}
+                    onToggle={() => toggleTab('movieRequests')}
+                  >
+                    <MovieRequestsComponent
+                      config={config}
+                      refreshConfig={fetchConfig}
+                    />
+                  </CollapsibleTab>
+
+                  {/* 追番订阅子标签 */}
+                  <CollapsibleTab
+                    title='追番订阅'
+                    icon={
+                      <Cat
+                        size={20}
+                        className='text-gray-600 dark:text-gray-400'
+                      />
+                    }
+                    isExpanded={expandedTabs.animeSubscription}
+                    onToggle={() => toggleTab('animeSubscription')}
+                  >
+                    <AnimeSubscriptionComponent
+                      config={config}
+                      refreshConfig={fetchConfig}
+                    />
+                  </CollapsibleTab>
+
+                  <CollapsibleTab
+                    title='网盘配置'
+                    icon={
+                      <Cloud
+                        size={20}
+                        className='text-gray-600 dark:text-gray-400'
+                      />
+                    }
+                    isExpanded={expandedTabs.netDiskConfig}
+                    onToggle={() => toggleTab('netDiskConfig')}
+                  >
+                    <NetDiskConfigComponent
+                      config={config}
+                      refreshConfig={fetchConfig}
+                    />
+                  </CollapsibleTab>
+                </div>
+              </CollapsibleTab>
+
+              {/* AI配置标签 */}
+              <CollapsibleTab
+                title='AI设定'
+                icon={
+                  <Bot size={20} className='text-gray-600 dark:text-gray-400' />
+                }
+                isExpanded={expandedTabs.aiConfig}
+                onToggle={() => toggleTab('aiConfig')}
+              >
+                <AIConfigComponent
+                  config={config}
+                  refreshConfig={fetchConfig}
+                />
+              </CollapsibleTab>
+
+              {/* 邮件配置标签 */}
+              <CollapsibleTab
+                title='邮件配置'
+                icon={
+                  <Mail
+                    size={20}
+                    className='text-gray-600 dark:text-gray-400'
+                  />
+                }
+                isExpanded={expandedTabs.emailConfig}
+                onToggle={() => toggleTab('emailConfig')}
+              >
+                <EmailConfigComponent
+                  config={config}
+                  refreshConfig={fetchConfig}
+                />
+              </CollapsibleTab>
+
+              {/* Telegram Bot 配置标签 */}
+              <CollapsibleTab
+                title='Telegram Bot'
+                icon={
+                  <Send
+                    size={20}
+                    className='text-gray-600 dark:text-gray-400'
+                  />
+                }
+                isExpanded={expandedTabs.telegramConfig}
+                onToggle={() => toggleTab('telegramConfig')}
+              >
+                <TelegramConfigComponent
+                  config={config}
+                  refreshConfig={fetchConfig}
+                />
+              </CollapsibleTab>
+
+              {/* 分类配置标签 */}
+              <CollapsibleTab
+                title='分类配置'
+                icon={
+                  <FolderOpen
+                    size={20}
+                    className='text-gray-600 dark:text-gray-400'
+                  />
+                }
+                isExpanded={expandedTabs.categoryConfig}
+                onToggle={() => toggleTab('categoryConfig')}
+              >
+                <CategoryConfig config={config} refreshConfig={fetchConfig} />
+              </CollapsibleTab>
+
+              {/* 自定义去广告标签 */}
+              <CollapsibleTab
+                title='自定义去广告'
+                icon={
+                  <svg
+                    width='20'
+                    height='20'
+                    viewBox='0 0 24 24'
+                    fill='none'
+                    stroke='currentColor'
+                    strokeWidth='2'
+                    strokeLinecap='round'
+                    strokeLinejoin='round'
+                    className='text-gray-600 dark:text-gray-400'
+                  >
+                    <path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z' />
+                    <path d='M8 12h8' />
+                  </svg>
+                }
+                isExpanded={expandedTabs.customAdFilter}
+                onToggle={() => toggleTab('customAdFilter')}
+              >
+                <CustomAdFilterConfig
+                  config={config}
+                  refreshConfig={fetchConfig}
+                />
+              </CollapsibleTab>
+
+              {/* 数据迁移标签 - 仅站长可见 */}
+              {role === 'owner' && (
+                <CollapsibleTab
+                  title='数据迁移'
+                  icon={
+                    <Database
+                      size={20}
+                      className='text-gray-600 dark:text-gray-400'
+                    />
+                  }
+                  isExpanded={expandedTabs.dataMigration}
+                  onToggle={() => toggleTab('dataMigration')}
+                >
+                  <DataMigration onRefreshConfig={refreshConfigAndUsers} />
+                </CollapsibleTab>
+              )}
+            </div>
           </div>
         </div>
       </div>

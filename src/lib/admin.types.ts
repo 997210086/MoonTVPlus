@@ -1,3 +1,6 @@
+export type AnimeScheduleDataSource = 'anilist' | 'bangumi' | 'yuc';
+export type AnimeScheduleDataSourceSetting = AnimeScheduleDataSource | 'auto';
+
 /** 备用 OpenList 源（可添加无限条，路径用「源名@路径」指定） */
 export interface OpenListExtraSource {
   name: string; // 源名字，唯一、非空、不含 @
@@ -46,9 +49,12 @@ export interface AdminConfig {
       | 'server-proxy'
       | 'custom-baseurl'
       | 'sakura';
+    BangumiCustomBaseUrl?: string;
+    BangumiCustomImageBaseUrl?: string;
     BangumiApiBaseUrl?: string;
     BangumiImageBaseUrl?: string;
     BangumiProxy?: string;
+    AnimeScheduleDataSource?: AnimeScheduleDataSourceSetting;
     LiveChartProxy?: string;
     BannerDataSource?: string; // 轮播图数据源：TMDB、TX 或 Douban
     RecommendationDataSource?: string; // 更多推荐数据源：Douban、TMDB、Mixed
@@ -115,7 +121,7 @@ export interface AdminConfig {
     }[];
   };
   SpecialSourceApis?: string[]; // 特殊源 key 列表，默认对普通入口隐藏
-  ClientAdSourceApis?: string[]; // 客户端去广告源 key 列表：MoonTVPlus APP / OrionTV 请求 source-detail 时 m3u8 套 proxy-m3u8
+  VideoSourceOrder?: string[]; // 视频源管理中的统一排序，包含 tvbox:<siteKey>
   SourceConfig: {
     key: string;
     name: string;
@@ -144,6 +150,12 @@ export interface AdminConfig {
     channelNumber?: number;
     disabled?: boolean;
     proxyMode?: 'full' | 'm3u8-only' | 'direct'; // 代理模式：full=全量代理，m3u8-only=仅代理m3u8，direct=直连
+    tvbox?: {
+      configUrl: string;
+      index: number;
+      revision: string;
+      channels?: unknown[]; // TVBox 订阅内嵌的频道分组
+    };
   }[];
   WebLiveConfig?: {
     key: string;
@@ -266,7 +278,7 @@ export interface AdminConfig {
     DecisionCustomModel?: string;
     // 联网搜索配置
     EnableWebSearch: boolean; // 是否启用联网搜索
-    WebSearchProvider?: 'tavily' | 'serper' | 'serpapi' | 'bing'; // 搜索服务提供商
+    WebSearchProvider?: 'parallel' | 'tavily' | 'serper' | 'serpapi' | 'bing'; // 搜索服务提供商
     TavilyApiKey?: string; // Tavily API密钥
     SerperApiKey?: string; // Serper.dev API密钥
     SerpApiKey?: string; // SerpAPI密钥
@@ -404,6 +416,32 @@ export interface AdminConfig {
     registrationEnabled?: boolean; // 是否启用 Telegram 注册
     notificationsEnabled?: boolean; // 是否启用 Telegram 通知
     defaultNotifications?: boolean; // 新绑定用户默认开启通知
+  };
+  TVBoxBridgeConfig?: {
+    Enabled: boolean; // 是否启用 TVBox 桥接
+    BaseUrl: string; // 桥接地址，如 http://127.0.0.1:8787
+    Token: string; // 桥接 Token，仅服务端使用
+    // 已加载的配置地址（用于管理面板回显；桥接侧已持久化快照）
+    ConfigUrl?: string;
+    // 多仓：已选定的具体仓库地址
+    SelectedDepotUrl?: string;
+    // 多仓列表快照，供管理面板恢复选择与切换仓库
+    Depot?: {
+      configUrl: string;
+      entries: Array<{ name: string; url: string }>;
+    } | null;
+    // 已发现的站点及视频源管理设置（key 为桥接 site.key）
+    Sites?: Array<{
+      key: string;
+      name: string;
+      enabled: boolean;
+      weight?: number;
+      api?: string;
+      unsupported?: boolean;
+      searchable?: number;
+    }>;
+    // 本地文件类来源屏蔽名单（site.key）
+    BlockedLocalSites?: string[];
   };
   MusicConfig?: {
     Enabled?: boolean; // 启用音乐功能

@@ -6,6 +6,7 @@ import { cookies } from 'next/headers';
 
 import './globals.css';
 
+import { resolveAnimeScheduleDataSourceSetting } from '@/lib/anime-schedule-source';
 import { parseAuthInfo } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
 import { getUserFeatureAccess } from '@/lib/permissions';
@@ -88,6 +89,15 @@ export default async function RootLayout({
   let tmdbImageBaseUrl = 'https://image.tmdb.org';
   let bangumiDataSource =
     (process.env.NEXT_PUBLIC_BANGUMI_DATA_SOURCE as any) || 'direct';
+  let animeScheduleDataSource = resolveAnimeScheduleDataSourceSetting();
+  let bangumiCustomBaseUrl =
+    process.env.BANGUMI_CUSTOM_BASE_URL ||
+    process.env.NEXT_PUBLIC_BANGUMI_CUSTOM_BASE_URL ||
+    '';
+  let bangumiCustomImageBaseUrl =
+    process.env.BANGUMI_CUSTOM_IMAGE_BASE_URL ||
+    process.env.NEXT_PUBLIC_BANGUMI_CUSTOM_IMAGE_BASE_URL ||
+    '';
   let bangumiApiBaseUrl =
     process.env.NEXT_PUBLIC_BANGUMI_API_BASE_URL ||
     process.env.BANGUMI_API_BASE_URL ||
@@ -134,7 +144,10 @@ export default async function RootLayout({
   let analyticsWebsiteId = '';
   let analyticsCustomScript = '';
   let musicFeatureEnabled = false;
-  let suwayomiEnabled = false;
+  let suwayomiEnabled = !!(
+    process.env.SUWAYOMI_ENABLED === 'true' &&
+    (process.env.SUWAYOMI_URL || process.env.NEXT_PUBLIC_SUWAYOMI_URL)
+  );
   let booksEnabled =
     process.env.OPDS_ENABLED === 'true' ||
     process.env.LEGADO_ENABLED === 'true';
@@ -186,6 +199,12 @@ export default async function RootLayout({
     tmdbImageBaseUrl =
       config.SiteConfig.TMDBImageBaseUrl || 'https://image.tmdb.org';
     bangumiDataSource = config.SiteConfig.BangumiDataSource || 'direct';
+    animeScheduleDataSource = resolveAnimeScheduleDataSourceSetting(
+      config.SiteConfig.AnimeScheduleDataSource
+    );
+    bangumiCustomBaseUrl = config.SiteConfig.BangumiCustomBaseUrl || '';
+    bangumiCustomImageBaseUrl =
+      config.SiteConfig.BangumiCustomImageBaseUrl || '';
     bangumiApiBaseUrl =
       config.SiteConfig.BangumiApiBaseUrl || 'https://api.bgm.tv';
     bangumiImageBaseUrl = config.SiteConfig.BangumiImageBaseUrl || '';
@@ -221,11 +240,15 @@ export default async function RootLayout({
     oidcButtonText = config.SiteConfig.OIDCButtonText || '';
     telegramLoginEnabled = Boolean(
       config.TelegramConfig?.enabled &&
-      config.TelegramConfig?.loginEnabled &&
-      (config.TelegramConfig?.botToken || process.env.TELEGRAM_BOT_TOKEN) &&
-      (config.TelegramConfig?.botUsername || process.env.TELEGRAM_BOT_USERNAME)
+        config.TelegramConfig?.loginEnabled &&
+        (config.TelegramConfig?.botToken || process.env.TELEGRAM_BOT_TOKEN) &&
+        (config.TelegramConfig?.botUsername ||
+          process.env.TELEGRAM_BOT_USERNAME)
     );
-    telegramBotUsername = config.TelegramConfig?.botUsername || process.env.TELEGRAM_BOT_USERNAME || '';
+    telegramBotUsername =
+      config.TelegramConfig?.botUsername ||
+      process.env.TELEGRAM_BOT_USERNAME ||
+      '';
     // AI配置
     aiEnabled = config.AIConfig?.Enabled || false;
     aiEnableHomepageEntry = config.AIConfig?.EnableHomepageEntry || false;
@@ -247,18 +270,16 @@ export default async function RootLayout({
     analyticsScriptUrl = config.SiteConfig?.AnalyticsScriptUrl || '';
     analyticsWebsiteId = config.SiteConfig?.AnalyticsWebsiteId || '';
     analyticsCustomScript = config.SiteConfig?.AnalyticsCustomScript || '';
-    // 音乐功能配置
-    musicFeatureEnabled = config.MusicConfig?.Enabled || false;
-    musicProxyEnabled = config.MusicConfig?.ProxyEnabled ?? true;
+    // Simplified deployment: keep existing settings in storage, but don't expose
+    // the Emby, books or music features until they are explicitly re-enabled in code.
+    musicFeatureEnabled = false;
+    musicProxyEnabled = false;
     // 漫画功能配置
     suwayomiEnabled = !!(
       config.SuwayomiConfig?.Enabled && config.SuwayomiConfig?.ServerURL
     );
-    // 电子书功能配置
-    const opdsConfig = config.OPDSConfig;
-    // 电子书馆同时支持 OPDS 与 Legado。Legado 源通过订阅单独配置，
-    // 不一定会出现在 OPDS Sources 中；入口应由“启用电子书馆”开关控制。
-    booksEnabled = !!opdsConfig?.Enabled;
+    // 电子书数据仍保留在数据库中，仅关闭入口和运行能力。
+    booksEnabled = false;
     // 高级推荐功能配置：存在已启用视频源脚本时显示
     advancedRecommendationEnabled =
       (await listEnabledSourceScripts()).length > 0;
@@ -269,12 +290,8 @@ export default async function RootLayout({
       config.OpenListConfig?.Username &&
       config.OpenListConfig?.Password
     );
-    // 检查是否启用了 Emby 功能（支持多源）
-    embyEnabled = !!(
-      config.EmbyConfig?.Sources &&
-      config.EmbyConfig.Sources.length > 0 &&
-      config.EmbyConfig.Sources.some((s) => s.enabled && s.ServerURL)
-    );
+    // 保留已保存的 Emby 配置，但不向客户端开放。
+    embyEnabled = false;
     // 检查是否启用了小雅功能
     xiaoyaEnabled = !!(
       config.XiaoyaConfig?.Enabled && config.XiaoyaConfig?.ServerURL
@@ -312,6 +329,9 @@ export default async function RootLayout({
     RecommendationDataSource: recommendationDataSource,
     TMDB_IMAGE_BASE_URL: tmdbImageBaseUrl,
     BANGUMI_DATA_SOURCE: bangumiDataSource,
+    ANIME_SCHEDULE_DATA_SOURCE: animeScheduleDataSource,
+    BANGUMI_CUSTOM_BASE_URL: bangumiCustomBaseUrl,
+    BANGUMI_CUSTOM_IMAGE_BASE_URL: bangumiCustomImageBaseUrl,
     BANGUMI_API_BASE_URL: bangumiApiBaseUrl,
     BANGUMI_IMAGE_BASE_URL: bangumiImageBaseUrl,
     ENABLE_TV_MODE: process.env.ENABLE_TV_MODE !== 'false',
@@ -397,43 +417,51 @@ export default async function RootLayout({
           }}
         />
         {/* 流量统计脚本 */}
-        {analyticsEnabled && analyticsProvider === 'umami' && analyticsScriptUrl && (
-          <>
-            {/* eslint-disable-next-line @next/next/no-sync-scripts */}
-            <script
-              async
-              defer
-              data-website-id={analyticsWebsiteId}
-              src={analyticsScriptUrl}
-            />
-          </>
-        )}
-        {analyticsEnabled && analyticsProvider === 'google' && analyticsWebsiteId && (
-          <>
-            {/* eslint-disable-next-line @next/next/no-sync-scripts */}
-            <script
-              async
-              src={`https://www.googletagmanager.com/gtag/js?id=${analyticsWebsiteId}`}
-            />
+        {analyticsEnabled &&
+          analyticsProvider === 'umami' &&
+          analyticsScriptUrl && (
+            <>
+              {/* eslint-disable-next-line @next/next/no-sync-scripts */}
+              <script
+                async
+                defer
+                data-website-id={analyticsWebsiteId}
+                src={analyticsScriptUrl}
+              />
+            </>
+          )}
+        {analyticsEnabled &&
+          analyticsProvider === 'google' &&
+          analyticsWebsiteId && (
+            <>
+              {/* eslint-disable-next-line @next/next/no-sync-scripts */}
+              <script
+                async
+                src={`https://www.googletagmanager.com/gtag/js?id=${analyticsWebsiteId}`}
+              />
+              <script
+                dangerouslySetInnerHTML={{
+                  __html: `window.dataLayer = window.dataLayer || [];function gtag(){dataLayer.push(arguments);}gtag('js', new Date());gtag('config', '${analyticsWebsiteId}');`,
+                }}
+              />
+            </>
+          )}
+        {analyticsEnabled &&
+          analyticsProvider === 'clarity' &&
+          analyticsWebsiteId && (
             <script
               dangerouslySetInnerHTML={{
-                __html: `window.dataLayer = window.dataLayer || [];function gtag(){dataLayer.push(arguments);}gtag('js', new Date());gtag('config', '${analyticsWebsiteId}');`,
+                __html: `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","${analyticsWebsiteId}");`,
               }}
             />
-          </>
-        )}
-        {analyticsEnabled && analyticsProvider === 'clarity' && analyticsWebsiteId && (
-          <script
-            dangerouslySetInnerHTML={{
-              __html: `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","${analyticsWebsiteId}");`,
-            }}
-          />
-        )}
-        {analyticsEnabled && analyticsProvider === 'custom' && analyticsCustomScript && (
-          <script
-            dangerouslySetInnerHTML={{ __html: analyticsCustomScript }}
-          />
-        )}
+          )}
+        {analyticsEnabled &&
+          analyticsProvider === 'custom' &&
+          analyticsCustomScript && (
+            <script
+              dangerouslySetInnerHTML={{ __html: analyticsCustomScript }}
+            />
+          )}
       </head>
       <body
         className={`${inter.className} min-h-screen bg-white text-gray-900 dark:bg-black dark:text-gray-200`}

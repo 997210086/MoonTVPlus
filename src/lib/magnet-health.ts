@@ -626,7 +626,7 @@ async function scrapeOneHttp(
     };
   }
   const q = Array.from(infoHashRaw)
-    .map((b) => `%${b.toString(16).padStart(2, '0')}`)
+    .map((b) => `%${Number(b).toString(16).padStart(2, '0')}`)
     .join('');
   const url = scrapeBase.includes('?')
     ? `${scrapeBase}&info_hash=${q}`

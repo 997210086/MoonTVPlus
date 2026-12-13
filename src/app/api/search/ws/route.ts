@@ -7,13 +7,16 @@ import { getAvailableApiSites, getConfig } from '@/lib/config';
 import { searchFromApi } from '@/lib/downstream';
 import { hasFeaturePermission } from '@/lib/permissions';
 import { yellowWords } from '@/lib/yellow';
-import { getProxyToken } from '@/lib/emby-token';
 import {
   executeSavedSourceScript,
   listEnabledSourceScripts,
   normalizeScriptSearchResults,
   normalizeScriptSources,
 } from '@/lib/source-script';
+import {
+  resolveTVBoxBridgeSites,
+  runTVBoxBridgeSearch,
+} from '@/lib/tvbox-bridge.server';
 
 export const runtime = 'nodejs';
 
@@ -29,33 +32,29 @@ export async function GET(request: NextRequest) {
   const privateOnly = searchParams.get('privateOnly') === '1';
 
   if (!query) {
-    return new Response(
-      JSON.stringify({ error: '搜索关键词不能为空' }),
-      {
-        status: 400,
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }
-    );
+    return new Response(JSON.stringify({ error: '搜索关键词不能为空' }), {
+      status: 400,
+      headers: {
+        'Content-Type': 'application/json',
+      },
+    });
   }
 
   const config = await getConfig();
   const apiSites = privateOnly
     ? []
     : await getAvailableApiSites(authInfo.username, specialOnly);
-  const [hasOpenListPermission, hasEmbyPermission] = await Promise.all([
-    hasFeaturePermission(authInfo.username, 'private_library'),
-    hasFeaturePermission(authInfo.username, 'emby'),
-  ]);
-  // 特殊源入口（/under）只搜影视源：私人影库（OpenList/Emby）不参与搜索。
+  const hasOpenListPermission = await hasFeaturePermission(
+    authInfo.username,
+    'private_library'
+  );
+  // 特殊源入口（/under）只搜影视源：私人影库不参与搜索。
   // 否则 0 个特殊源时也会去搜私人影库，既串味又要白等 20s 超时。
   const canAccessOpenList = hasOpenListPermission && !specialOnly;
-  const canAccessEmby = hasEmbyPermission && !specialOnly;
 
   // 创建权重映射表
   const weightMap = new Map<string, number>();
-  config.SourceConfig.forEach(source => {
+  config.SourceConfig.forEach((source) => {
     weightMap.set(source.key, source.weight ?? 0);
   });
 
@@ -75,13 +74,6 @@ export async function GET(request: NextRequest) {
     config.OpenListConfig?.Password
   );
 
-  // 检查是否配置了 Emby（支持多源）
-  const hasEmby = !!(
-    canAccessEmby &&
-    config.EmbyConfig?.Sources &&
-    config.EmbyConfig.Sources.length > 0 &&
-    config.EmbyConfig.Sources.some(s => s.enabled && s.ServerURL)
-  );
   const enabledScripts = privateOnly ? [] : await listEnabledSourceScripts();
 
   // 共享状态
@@ -95,7 +87,10 @@ export async function GET(request: NextRequest) {
       // 辅助函数：安全地向控制器写入数据
       const safeEnqueue = (data: Uint8Array) => {
         try {
-          if (streamClosed || (!controller.desiredSize && controller.desiredSize !== 0)) {
+          if (
+            streamClosed ||
+            (!controller.desiredSize && controller.desiredSize !== 0)
+          ) {
             // 流已标记为关闭或控制器已关闭
             return false;
           }
@@ -109,26 +104,29 @@ export async function GET(request: NextRequest) {
         }
       };
 
-      // 获取 Emby 源数量
-      let embySourcesCount = 0;
-      if (hasEmby) {
-        try {
-          const { embyManager } = await import('@/lib/emby-manager');
-          const embySourcesMap = await embyManager.getAllClients();
-          embySourcesCount = embySourcesMap.size;
-        } catch (error) {
-          console.error('[Search WS] 获取 Emby 源数量失败:', error);
-        }
-      }
+      // TVBox 桥接源：一个桥接 site 展开成一个本地源条目（tvbox:<siteKey>）。
+      // 桥接不可达时返回空数组，静默降级，不影响其它源。
+      const bridgeSites = privateOnly
+        ? []
+        : await resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
+            (error) => {
+              console.warn('[Search WS] 获取 TVBox 桥接站点失败:', error);
+              return [];
+            }
+          );
 
-      const totalSourceCount = sortedApiSites.length + (hasOpenList ? 1 : 0) + embySourcesCount + enabledScripts.length;
+      const totalSourceCount =
+        sortedApiSites.length +
+        (hasOpenList ? 1 : 0) +
+        enabledScripts.length +
+        bridgeSites.length;
 
       // 发送开始事件
       const startEvent = `data: ${JSON.stringify({
         type: 'start',
         query,
         totalSources: totalSourceCount,
-        timestamp: Date.now()
+        timestamp: Date.now(),
       })}\n\n`;
 
       if (!safeEnqueue(encoder.encode(startEvent))) {
@@ -145,7 +143,7 @@ export async function GET(request: NextRequest) {
           type: 'complete',
           totalResults: allResults.length,
           completedSources,
-          timestamp: Date.now()
+          timestamp: Date.now(),
         })}\n\n`;
 
         if (safeEnqueue(encoder.encode(completeEvent))) {
@@ -163,122 +161,14 @@ export async function GET(request: NextRequest) {
         return;
       }
 
-      // 搜索 Emby（如果配置了）- 异步带超时，支持多源
-      if (hasEmby) {
-        (async () => {
-          let embyCompletedCount = 0;
-          try {
-            const { embyManager } = await import('@/lib/emby-manager');
-            const embySourcesMap = await embyManager.getAllClients();
-            const embySources = Array.from(embySourcesMap.values());
-
-            // 获取代理 token（用于图片代理）
-            const proxyToken = await getProxyToken(request);
-
-            // 为每个 Emby 源并发搜索，并单独发送结果
-            const embySearchPromises = embySources.map(async ({ client, config: embyConfig }) => {
-              try {
-                const searchResult = await client.getItems({
-                  searchTerm: query,
-                  IncludeItemTypes: 'Movie,Series',
-                  Recursive: true,
-                  Fields: 'Overview,ProductionYear',
-                  Limit: 50,
-                });
-
-                const sourceValue = embySources.length === 1 ? 'emby' : `emby_${embyConfig.key}`;
-                const sourceName = embySources.length === 1 ? 'Emby' : embyConfig.name;
-
-                // 添加安全检查，确保 Items 存在且是数组
-                const items = Array.isArray(searchResult?.Items) ? searchResult.Items : [];
-                const results = items.map((item) => ({
-                  id: item.Id,
-                  source: sourceValue,
-                  source_name: sourceName,
-                  weight: weightMap.get(sourceValue) ?? 0,
-                  title: item.Name,
-                  poster: client.getImageUrl(item.Id, 'Primary', undefined, client.isProxyEnabled() ? proxyToken || undefined : undefined),
-                  episodes: [],
-                  episodes_titles: [],
-                  year: item.ProductionYear?.toString() || '',
-                  desc: item.Overview || '',
-                  type_name: item.Type === 'Movie' ? '电影' : '电视剧',
-                  douban_id: 0,
-                }));
-
-                // 单独发送每个源的结果
-                embyCompletedCount++;
-                completedSources++;
-                if (!streamClosed) {
-                  const sourceEvent = `data: ${JSON.stringify({
-                    type: 'source_result',
-                    source: sourceValue,
-                    sourceName: sourceName,
-                    results: results,
-                    timestamp: Date.now()
-                  })}\n\n`;
-                  if (safeEnqueue(encoder.encode(sourceEvent))) {
-                    if (results.length > 0) {
-                      allResults.push(...results);
-                    }
-                  } else {
-                    streamClosed = true;
-                  }
-                }
-                maybeComplete();
-
-                return results;
-              } catch (error) {
-                console.error(`[Search WS] 搜索 ${embyConfig.name} 失败:`, error);
-                embyCompletedCount++;
-                completedSources++;
-                // 发送空结果
-                if (!streamClosed) {
-                  const sourceValue = embySources.length === 1 ? 'emby' : `emby_${embyConfig.key}`;
-                  const sourceName = embySources.length === 1 ? 'Emby' : embyConfig.name;
-                  const sourceEvent = `data: ${JSON.stringify({
-                    type: 'source_result',
-                    source: sourceValue,
-                    sourceName: sourceName,
-                    results: [],
-                    timestamp: Date.now()
-                  })}\n\n`;
-                  safeEnqueue(encoder.encode(sourceEvent));
-                }
-                maybeComplete();
-                return [];
-              }
-            });
-
-            await Promise.all(embySearchPromises);
-          } catch (error) {
-            console.error('[Search WS] 搜索 Emby 整体失败:', error);
-            // 如果整个 emby 搜索失败，需要补齐未完成的源
-            const remainingSources = embySourcesCount - embyCompletedCount;
-            for (let i = 0; i < remainingSources; i++) {
-              completedSources++;
-              if (!streamClosed) {
-                const sourceEvent = `data: ${JSON.stringify({
-                  type: 'source_result',
-                  source: 'emby',
-                  sourceName: 'Emby',
-                  results: [],
-                  timestamp: Date.now()
-                })}\n\n`;
-                safeEnqueue(encoder.encode(sourceEvent));
-              }
-              maybeComplete();
-            }
-          }
-        })();
-      }
-
       // 搜索 OpenList（如果配置了）- 异步带超时
       if (hasOpenList) {
         Promise.race([
           (async () => {
             try {
-              const { getCachedMetaInfo, setCachedMetaInfo } = await import('@/lib/openlist-cache');
+              const { getCachedMetaInfo, setCachedMetaInfo } = await import(
+                '@/lib/openlist-cache'
+              );
               const { getTMDBImageUrl } = await import('@/lib/tmdb.search');
               const { db } = await import('@/lib/db');
 
@@ -297,8 +187,12 @@ export async function GET(request: NextRequest) {
               if (metaInfo && metaInfo.folders) {
                 return Object.entries(metaInfo.folders)
                   .filter(([key, info]: [string, any]) => {
-                    const matchFolder = info.folderName.toLowerCase().includes(query.toLowerCase());
-                    const matchTitle = info.title.toLowerCase().includes(query.toLowerCase());
+                    const matchFolder = info.folderName
+                      .toLowerCase()
+                      .includes(query.toLowerCase());
+                    const matchTitle = info.title
+                      .toLowerCase()
+                      .includes(query.toLowerCase());
                     return matchFolder || matchTitle;
                   })
                   .map(([key, info]: [string, any]) => ({
@@ -330,13 +224,15 @@ export async function GET(request: NextRequest) {
             completedSources++;
             if (!streamClosed) {
               // 添加安全检查，确保结果是数组
-              const safeResults = Array.isArray(openlistResults) ? openlistResults : [];
+              const safeResults = Array.isArray(openlistResults)
+                ? openlistResults
+                : [];
               const sourceEvent = `data: ${JSON.stringify({
                 type: 'source_result',
                 source: 'openlist',
                 sourceName: '私人影库',
                 results: safeResults,
-                timestamp: Date.now()
+                timestamp: Date.now(),
               })}\n\n`;
               if (!safeEnqueue(encoder.encode(sourceEvent))) {
                 streamClosed = true;
@@ -357,7 +253,7 @@ export async function GET(request: NextRequest) {
                 source: 'openlist',
                 sourceName: '私人影库',
                 results: [],
-                timestamp: Date.now()
+                timestamp: Date.now(),
               })}\n\n`;
               safeEnqueue(encoder.encode(sourceEvent));
             }
@@ -376,7 +272,7 @@ export async function GET(request: NextRequest) {
             ),
           ]);
 
-          const results = await searchPromise as any[];
+          const results = (await searchPromise) as any[];
 
           // 添加安全检查，确保结果是数组
           const safeResults = Array.isArray(results) ? results : [];
@@ -386,13 +282,15 @@ export async function GET(request: NextRequest) {
           if (!config.SiteConfig.DisableYellowFilter) {
             filteredResults = safeResults.filter((result) => {
               const typeName = result.type_name || '';
-              return !yellowWords.some((word: string) => typeName.includes(word));
+              return !yellowWords.some((word: string) =>
+                typeName.includes(word)
+              );
             });
           }
 
           filteredResults = filteredResults.map((result) => ({
             ...result,
-            weight: result.weight ?? (weightMap.get(result.source) ?? 0),
+            weight: result.weight ?? weightMap.get(result.source) ?? 0,
           }));
 
           // 发送该源的搜索结果
@@ -404,7 +302,7 @@ export async function GET(request: NextRequest) {
               source: site.key,
               sourceName: site.name,
               results: filteredResults,
-              timestamp: Date.now()
+              timestamp: Date.now(),
             })}\n\n`;
 
             if (!safeEnqueue(encoder.encode(sourceEvent))) {
@@ -416,7 +314,6 @@ export async function GET(request: NextRequest) {
           if (filteredResults.length > 0) {
             allResults.push(...filteredResults);
           }
-
         } catch (error) {
           console.warn(`搜索失败 ${site.name}:`, error);
 
@@ -429,7 +326,7 @@ export async function GET(request: NextRequest) {
               source: site.key,
               sourceName: site.name,
               error: error instanceof Error ? error.message : '搜索失败',
-              timestamp: Date.now()
+              timestamp: Date.now(),
             })}\n\n`;
 
             if (!safeEnqueue(encoder.encode(errorEvent))) {
@@ -447,7 +344,7 @@ export async function GET(request: NextRequest) {
               type: 'complete',
               totalResults: allResults.length,
               completedSources,
-              timestamp: Date.now()
+              timestamp: Date.now(),
             })}\n\n`;
 
             if (safeEnqueue(encoder.encode(completeEvent))) {
@@ -472,11 +369,16 @@ export async function GET(request: NextRequest) {
               payload: {},
             }),
             new Promise((_, reject) =>
-              setTimeout(() => reject(new Error(`${script.name} timeout`)), 20000)
+              setTimeout(
+                () => reject(new Error(`${script.name} timeout`)),
+                20000
+              )
             ),
           ]);
 
-          const sources = normalizeScriptSources((sourcesExecution as any).result);
+          const sources = normalizeScriptSources(
+            (sourcesExecution as any).result
+          );
           const sourceResults = await Promise.all(
             sources.map(async (source) => {
               const execution = await Promise.race([
@@ -490,7 +392,13 @@ export async function GET(request: NextRequest) {
                   },
                 }),
                 new Promise((_, reject) =>
-                  setTimeout(() => reject(new Error(`${script.name}/${source.name} timeout`)), 20000)
+                  setTimeout(
+                    () =>
+                      reject(
+                        new Error(`${script.name}/${source.name} timeout`)
+                      ),
+                    20000
+                  )
                 ),
               ]);
 
@@ -508,7 +416,9 @@ export async function GET(request: NextRequest) {
           if (!config.SiteConfig.DisableYellowFilter) {
             filteredResults = filteredResults.filter((result) => {
               const typeName = result.type_name || '';
-              return !yellowWords.some((word: string) => typeName.includes(word));
+              return !yellowWords.some((word: string) =>
+                typeName.includes(word)
+              );
             });
           }
 
@@ -520,7 +430,7 @@ export async function GET(request: NextRequest) {
               source: `script:${script.key}`,
               sourceName: script.name,
               results: filteredResults,
-              timestamp: Date.now()
+              timestamp: Date.now(),
             })}\n\n`;
 
             if (!safeEnqueue(encoder.encode(sourceEvent))) {
@@ -543,7 +453,7 @@ export async function GET(request: NextRequest) {
               source: `script:${script.key}`,
               sourceName: script.name,
               error: error instanceof Error ? error.message : '搜索失败',
-              timestamp: Date.now()
+              timestamp: Date.now(),
             })}\n\n`;
 
             if (!safeEnqueue(encoder.encode(errorEvent))) {
@@ -559,7 +469,7 @@ export async function GET(request: NextRequest) {
               type: 'complete',
               totalResults: allResults.length,
               completedSources,
-              timestamp: Date.now()
+              timestamp: Date.now(),
             })}\n\n`;
 
             if (safeEnqueue(encoder.encode(completeEvent))) {
@@ -574,8 +484,86 @@ export async function GET(request: NextRequest) {
         }
       });
 
+      const bridgePromises =
+        bridgeSites.length > 0
+          ? [
+              runTVBoxBridgeSearch({
+                sites: bridgeSites,
+                keyword: query,
+                onSource: ({ site, results, error }) => {
+                  let filteredResults = results;
+                  if (!config.SiteConfig.DisableYellowFilter) {
+                    filteredResults = filteredResults.filter((result) => {
+                      const typeName = result.type_name || '';
+                      return !yellowWords.some((word: string) =>
+                        typeName.includes(word)
+                      );
+                    });
+                  }
+                  filteredResults = filteredResults.map((result) => ({
+                    ...result,
+                    weight: result.weight ?? weightMap.get(result.source) ?? 0,
+                  }));
+
+                  completedSources++;
+
+                  if (!streamClosed) {
+                    const payload = error
+                      ? {
+                          type: 'source_error' as const,
+                          source: site.key,
+                          sourceName: site.name,
+                          error,
+                          timestamp: Date.now(),
+                        }
+                      : {
+                          type: 'source_result' as const,
+                          source: site.key,
+                          sourceName: site.name,
+                          results: filteredResults,
+                          timestamp: Date.now(),
+                        };
+                    if (
+                      !safeEnqueue(
+                        encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)
+                      )
+                    ) {
+                      streamClosed = true;
+                      return;
+                    }
+                  }
+
+                  if (filteredResults.length > 0) {
+                    allResults.push(...filteredResults);
+                  }
+
+                  if (completedSources === totalSourceCount && !streamClosed) {
+                    const completeEvent = `data: ${JSON.stringify({
+                      type: 'complete',
+                      totalResults: allResults.length,
+                      completedSources,
+                      timestamp: Date.now(),
+                    })}\n\n`;
+                    if (safeEnqueue(encoder.encode(completeEvent))) {
+                      streamClosed = true;
+                      try {
+                        controller.close();
+                      } catch (error) {
+                        console.warn('Failed to close controller:', error);
+                      }
+                    }
+                  }
+                },
+              }),
+            ]
+          : [];
+
       // 等待所有搜索完成
-      await Promise.allSettled([...searchPromises, ...scriptPromises]);
+      await Promise.allSettled([
+        ...searchPromises,
+        ...scriptPromises,
+        ...bridgePromises,
+      ]);
     },
 
     cancel() {
@@ -590,7 +578,7 @@ export async function GET(request: NextRequest) {
     headers: {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
+      Connection: 'keep-alive',
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET',
       'Access-Control-Allow-Headers': 'Content-Type',

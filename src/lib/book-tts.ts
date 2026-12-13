@@ -112,7 +112,7 @@ function isArrayBufferLike(audio: unknown): audio is { arrayBuffer: () => Promis
 }
 
 async function toBuffer(audio: unknown): Promise<Buffer> {
-  if (Buffer.isBuffer(audio)) return audio;
+  if (Buffer.isBuffer(audio)) return audio as Buffer;
   if (audio instanceof Uint8Array) return Buffer.from(audio);
   if (audio instanceof ArrayBuffer) return Buffer.from(audio);
   if (isArrayBufferLike(audio)) return Buffer.from(await audio.arrayBuffer());

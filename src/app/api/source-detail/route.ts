@@ -5,7 +5,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getAvailableApiSites, getCacheTime, getConfig } from '@/lib/config';
 import { getDetailFromApiV2 } from '@/lib/downstream';
-import { getProxyToken } from '@/lib/emby-token';
 import { hasFeaturePermission } from '@/lib/permissions';
 import {
   createBaiduNetdiskSession,
@@ -67,80 +66,9 @@ import {
   normalizeScriptSources,
   parseScriptSourceValue,
 } from '@/lib/source-script';
+import { parseTVBoxBridgeSourceValue } from '@/lib/tvbox-bridge.shared';
 
 export const runtime = 'nodejs';
-
-/**
- * 解析站点 origin。
- * 优先级：SITE_BASE（站点 url 环境变量）> NEXT_PUBLIC_SITE_URL > 请求头 Host。
- */
-function getRequestSiteOrigin(request: NextRequest): string {
-  const fromEnv =
-    (process.env.SITE_BASE || '').trim() ||
-    (process.env.NEXT_PUBLIC_SITE_URL || '').trim();
-
-  if (fromEnv) {
-    return fromEnv.replace(/\/$/, '');
-  }
-
-  let host =
-    request.headers.get('host') || request.headers.get('x-forwarded-host');
-
-  if (host && !/^[a-zA-Z0-9.-]+(:\d+)?$/.test(host)) {
-    host = null;
-  }
-
-  if (!host) {
-    try {
-      host = new URL(request.url).host;
-    } catch {
-      host = 'localhost';
-    }
-  }
-
-  const proto =
-    request.headers.get('x-forwarded-proto') ||
-    (host.includes('localhost') || host.includes('127.0.0.1')
-      ? 'http'
-      : 'https');
-
-  return `${proto}://${host}`.replace(/\/$/, '');
-}
-
-/**
- * MoonTVPlus APP / OrionTV 客户端：对配置的视频源 m3u8 套一层去广告代理。
- * UA 小写包含 "moontvplus app" 或 "oriontv" 时生效（不匹配仅含 moontvplus 的其它客户端）。
- */
-function applyClientAdProxyToEpisodes(
-  request: NextRequest,
-  sourceCode: string,
-  episodes: string[] | undefined,
-  clientAdSourceApis: string[] | undefined
-): string[] | undefined {
-  if (!episodes || episodes.length === 0) return episodes;
-  if (!clientAdSourceApis || !clientAdSourceApis.includes(sourceCode)) {
-    return episodes;
-  }
-
-  const ua = (request.headers.get('user-agent') || '').toLowerCase();
-  if (!ua.includes('moontvplus app') && !ua.includes('oriontv')) {
-    return episodes;
-  }
-
-  const origin = getRequestSiteOrigin(request);
-  return episodes.map((episode) => {
-    if (!episode || typeof episode !== 'string') return episode;
-    if (
-      episode.includes('/api/proxy-m3u8') ||
-      episode.includes('/api/proxy/vod/m3u8')
-    ) {
-      return episode;
-    }
-    // 仅处理 http(s) 直链 m3u8，站内相对播放地址不改写
-    if (!/^https?:\/\//i.test(episode)) return episode;
-    return `${origin}/api/proxy-m3u8?url=${encodeURIComponent(episode)}`;
-  });
-}
 
 /**
  * 网盘集标题：保留完整文件名（去掉常见视频扩展名），
@@ -241,115 +169,59 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // 特殊处理 emby 源（支持多源）
-  if (sourceCode === 'emby' || sourceCode.startsWith('emby_')) {
+  // TVBox 桥接源：一个 site 就是一张卡，sources[] 全部当作线路放进 lines[]
+  const bridgeSiteKey = parseTVBoxBridgeSourceValue(sourceCode);
+  if (bridgeSiteKey) {
     try {
-      const config = await getConfig();
+      const {
+        getTVBoxBridgeEndpoint,
+        resolveTVBoxBridgeSites,
+        getTVBoxBridgeDetail,
+        normalizeTVBoxBridgeDetailResult,
+      } = await import('@/lib/tvbox-bridge.server');
 
-      // 检查是否有启用的 Emby 源
-      if (
-        !config.EmbyConfig?.Sources ||
-        config.EmbyConfig.Sources.length === 0
-      ) {
-        throw new Error('Emby 未配置或未启用');
+      const sites = await resolveTVBoxBridgeSites(
+        authInfo.username,
+        specialOnly
+      );
+      const site = sites.find((item) => item.siteKey === bridgeSiteKey);
+      if (!site) {
+        return NextResponse.json(
+          { error: '该 TVBox 源不可用或已被停用' },
+          { status: 403 }
+        );
       }
 
-      // 解析 embyKey
-      let embyKey: string | undefined;
-      if (sourceCode.startsWith('emby_')) {
-        embyKey = sourceCode.substring(5); // 'emby_'.length = 5
+      const endpoint = await getTVBoxBridgeEndpoint();
+      if (!endpoint) {
+        return NextResponse.json(
+          { error: 'TVBox 桥接未启用' },
+          { status: 503 }
+        );
       }
 
-      // 使用 EmbyManager 获取客户端和配置
-      const { embyManager } = await import('@/lib/emby-manager');
-      const sources = await embyManager.getEnabledSources();
-      const sourceConfig = sources.find((s) => s.key === embyKey);
-      const sourceName = sourceConfig?.name || 'Emby';
+      const detail = await getTVBoxBridgeDetail(endpoint, site.siteKey, id);
+      const normalized = normalizeTVBoxBridgeDetailResult({
+        source: sourceCode,
+        site,
+        detailId: id,
+        result: detail,
+        specialOnly,
+      });
 
-      const client = await embyManager.getClient(embyKey);
-
-      // 获取代理 token（图片/字幕代理使用；没有 token 时会回退到登录态校验）
-      const proxyToken = await getProxyToken(request);
-
-      // 获取媒体详情
-      const item = await client.getItem(id);
-
-      // 根据类型处理
-      if (item.Type === 'Movie') {
-        // 电影
-        const subtitles = client.getSubtitles(item, proxyToken);
-
-        const result = {
-          source: sourceCode, // 保持与请求一致（emby 或 emby_key）
-          source_name: sourceName,
-          id: item.Id,
-          title: item.Name,
-          poster: client.getImageUrl(
-            item.Id,
-            'Primary',
-            undefined,
-            proxyToken || undefined
-          ),
-          year: item.ProductionYear?.toString() || '',
-          douban_id: 0,
-          desc: item.Overview || '',
-          episodes: [await client.getBrowserStreamUrl(item.Id)],
-          episodes_titles: [item.Name],
-          subtitles: subtitles.length > 0 ? [subtitles] : [],
-          proxyMode: false,
-        };
-
-        return NextResponse.json(result);
-      } else if (item.Type === 'Series') {
-        // 剧集 - 获取所有季和集
-        const seasons = await client.getSeasons(item.Id);
-        const allEpisodes: any[] = [];
-
-        for (const season of seasons) {
-          const episodes = await client.getEpisodes(item.Id, season.Id);
-          allEpisodes.push(...episodes);
-        }
-
-        // 按季和集排序
-        allEpisodes.sort((a, b) => {
-          if (a.ParentIndexNumber !== b.ParentIndexNumber) {
-            return (a.ParentIndexNumber || 0) - (b.ParentIndexNumber || 0);
-          }
-          return (a.IndexNumber || 0) - (b.IndexNumber || 0);
-        });
-
-        const result = {
-          source: sourceCode, // 保持与请求一致（emby 或 emby_key）
-          source_name: sourceName,
-          id: item.Id,
-          title: item.Name,
-          poster: client.getImageUrl(
-            item.Id,
-            'Primary',
-            undefined,
-            proxyToken || undefined
-          ),
-          year: item.ProductionYear?.toString() || '',
-          douban_id: 0,
-          desc: item.Overview || '',
-          episodes: await Promise.all(
-            allEpisodes.map((ep) => client.getBrowserStreamUrl(ep.Id))
-          ),
-          episodes_titles: allEpisodes.map((ep) => {
-            const seasonNum = ep.ParentIndexNumber || 1;
-            const episodeNum = ep.IndexNumber || 1;
-            return `S${seasonNum.toString().padStart(2, '0')}E${episodeNum
-              .toString()
-              .padStart(2, '0')}`;
-          }),
-          subtitles: allEpisodes.map((ep) => client.getSubtitles(ep, proxyToken)),
-          proxyMode: false,
-        };
-
-        return NextResponse.json(result);
-      } else {
-        throw new Error('不支持的媒体类型');
+      // 请求里指定了线路就按它展开剧集：换线路后回填卡片的详情
+      // 不能拿默认的第一条线路覆盖（否则选中的线路会被顶回第一条）
+      const requestedLine = searchParams.get('line');
+      const requested = requestedLine
+        ? normalized.lines?.find((line) => line.name === requestedLine)
+        : undefined;
+      if (requested) {
+        normalized.activeLine = requested.name;
+        normalized.episodes = requested.episodes;
+        normalized.episodes_titles = requested.episodes_titles;
       }
+
+      return NextResponse.json(normalized);
     } catch (error) {
       return NextResponse.json(
         { error: (error as Error).message },
@@ -1085,7 +957,9 @@ export async function GET(request: NextRequest) {
 
       // 使用 folderName 构建实际路径（folderName 可能带「源名@」前缀，需解析出源与真实路径）
       const folderName = folderMeta.folderName;
-      const { resolveFolderSource, createClientForSource } = await import('@/lib/openlist-sources');
+      const { resolveFolderSource, createClientForSource } = await import(
+        '@/lib/openlist-sources'
+      );
       const resolved = resolveFolderSource(config, folderName);
       if (!resolved) {
         throw new Error('OpenList 未配置');
@@ -1097,7 +971,9 @@ export async function GET(request: NextRequest) {
       const { getCachedVideoInfo, setCachedVideoInfo } = await import(
         '@/lib/openlist-cache'
       );
-      const { formatEpisodeDisplayTitle, parseVideoFileName } = await import('@/lib/video-parser');
+      const { formatEpisodeDisplayTitle, parseVideoFileName } = await import(
+        '@/lib/video-parser'
+      );
 
       const client = createClientForSource(source);
 
@@ -1206,7 +1082,11 @@ export async function GET(request: NextRequest) {
             };
           }
           let displayTitle = formatEpisodeDisplayTitle(
-            { episode: episodeInfo.episode, season: episodeInfo.season, isOVA: episodeInfo.isOVA },
+            {
+              episode: episodeInfo.episode,
+              season: episodeInfo.season,
+              isOVA: episodeInfo.isOVA,
+            },
             hasMultipleSeasons
           );
           if (!displayTitle) {
@@ -1235,7 +1115,9 @@ export async function GET(request: NextRequest) {
 
       // 3. 从 metainfo 中获取元数据
       const { getTMDBImageUrl } = await import('@/lib/tmdb.search');
-      const { resolvePathMetaForSource } = await import('@/lib/openlist-path-meta');
+      const { resolvePathMetaForSource } = await import(
+        '@/lib/openlist-path-meta'
+      );
       // folderName 为 metainfo 完整路径，PathMeta 按「真实路径 + 源」匹配
       const pathMetaResolved = resolvePathMetaForSource(
         source.name,
@@ -1298,31 +1180,7 @@ export async function GET(request: NextRequest) {
       proxyMode: apiSite.proxyMode || false,
     };
 
-    // 客户端广告配置：指定源 + APP/OrionTV UA 时 m3u8 套 proxy-m3u8
-    const adminConfig = await getConfig();
-    const clientAdEnabled = (adminConfig.ClientAdSourceApis || []).includes(
-      sourceCode
-    );
-    resultWithProxy.episodes =
-      applyClientAdProxyToEpisodes(
-        request,
-        sourceCode,
-        resultWithProxy.episodes,
-        adminConfig.ClientAdSourceApis
-      ) || resultWithProxy.episodes;
-
     const cacheTime = await getCacheTime();
-
-    // 同一源在不同 UA 下 episodes 可能不同，避免 CDN/共享缓存串号
-    if (clientAdEnabled) {
-      return NextResponse.json(resultWithProxy, {
-        headers: {
-          'Cache-Control': 'private, no-store',
-          Vary: 'User-Agent',
-          'Netlify-Vary': 'query',
-        },
-      });
-    }
 
     return NextResponse.json(resultWithProxy, {
       headers: {

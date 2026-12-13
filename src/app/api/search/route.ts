@@ -5,7 +5,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getAvailableApiSites, getCacheTime, getConfig } from '@/lib/config';
 import { searchFromApi } from '@/lib/downstream';
-import { getProxyToken } from '@/lib/emby-token';
 import { hasFeaturePermission } from '@/lib/permissions';
 import {
   executeSavedSourceScript,
@@ -13,6 +12,10 @@ import {
   normalizeScriptSearchResults,
   normalizeScriptSources,
 } from '@/lib/source-script';
+import {
+  resolveTVBoxBridgeSites,
+  runTVBoxBridgeSearch,
+} from '@/lib/tvbox-bridge.server';
 import { yellowWords } from '@/lib/yellow';
 
 export const runtime = 'nodejs';
@@ -47,18 +50,17 @@ export async function GET(request: NextRequest) {
   const apiSites = privateOnly
     ? []
     : await getAvailableApiSites(authInfo.username, specialOnly);
-  const [hasOpenListPermission, hasEmbyPermission] = await Promise.all([
-    hasFeaturePermission(authInfo.username, 'private_library'),
-    hasFeaturePermission(authInfo.username, 'emby'),
-  ]);
-  // 特殊源入口（/under）只搜影视源：私人影库（OpenList/Emby）不参与搜索。
+  const hasOpenListPermission = await hasFeaturePermission(
+    authInfo.username,
+    'private_library'
+  );
+  // 特殊源入口（/under）只搜影视源：私人影库不参与搜索。
   // 否则 0 个特殊源时也会去搜私人影库，既串味又要白等 20s 超时。
   const canAccessOpenList = hasOpenListPermission && !specialOnly;
-  const canAccessEmby = hasEmbyPermission && !specialOnly;
 
   // 创建权重映射表
   const weightMap = new Map<string, number>();
-  config.SourceConfig.forEach(source => {
+  config.SourceConfig.forEach((source) => {
     weightMap.set(source.key, source.weight ?? 0);
   });
 
@@ -71,68 +73,14 @@ export async function GET(request: NextRequest) {
     config.OpenListConfig?.Password
   );
 
-  // 获取所有启用的 Emby 源
-  const { embyManager } = await import('@/lib/emby-manager');
-  const embySourcesMap = await embyManager.getAllClients();
-  const embySources = canAccessEmby ? Array.from(embySourcesMap.values()) : [];
-
-  console.log('[Search] Emby sources count:', embySources.length);
-  console.log('[Search] Emby sources:', embySources.map(s => ({ key: s.config.key, name: s.config.name })));
-
-  // 获取代理 token（用于图片代理）
-  const proxyToken = await getProxyToken(request);
-
-  // 为每个 Emby 源创建搜索 Promise（全部并发，无限制）
-  const embyPromises = embySources.map(({ client, config: embyConfig }) =>
-    Promise.race([
-      (async () => {
-        try {
-          const searchResult = await client.getItems({
-            searchTerm: query,
-            IncludeItemTypes: 'Movie,Series',
-            Recursive: true,
-            Fields: 'Overview,ProductionYear',
-            Limit: 50,
-          });
-
-          // 如果只有一个Emby源，保持旧格式（向后兼容）
-          const sourceValue = embySources.length === 1 ? 'emby' : `emby_${embyConfig.key}`;
-          const sourceName = embySources.length === 1 ? 'Emby' : embyConfig.name;
-
-          return searchResult.Items.map((item) => ({
-            id: item.Id,
-            source: sourceValue,
-            source_name: sourceName,
-            weight: weightMap.get(sourceValue) ?? 0,
-            title: item.Name,
-            poster: client.getImageUrl(item.Id, 'Primary', undefined, client.isProxyEnabled() ? proxyToken || undefined : undefined),
-            episodes: [],
-            episodes_titles: [],
-            year: item.ProductionYear?.toString() || '',
-            desc: item.Overview || '',
-            type_name: item.Type === 'Movie' ? '电影' : '电视剧',
-            douban_id: 0,
-          }));
-        } catch (error) {
-          console.error(`[Search] 搜索 ${embyConfig.name} 失败:`, error);
-          return [];
-        }
-      })(),
-      new Promise<any[]>((_, reject) =>
-        setTimeout(() => reject(new Error(`${embyConfig.name} timeout`)), 20000)
-      ),
-    ]).catch((error) => {
-      console.error(`[Search] 搜索 ${embyConfig.name} 超时:`, error);
-      return [];
-    })
-  );
-
   // 搜索 OpenList（如果配置了）- 异步带超时
   const openlistPromise = hasOpenList
     ? Promise.race([
         (async () => {
           try {
-            const { getCachedMetaInfo, setCachedMetaInfo } = await import('@/lib/openlist-cache');
+            const { getCachedMetaInfo, setCachedMetaInfo } = await import(
+              '@/lib/openlist-cache'
+            );
             const { getTMDBImageUrl } = await import('@/lib/tmdb.search');
             const { db } = await import('@/lib/db');
 
@@ -151,8 +99,12 @@ export async function GET(request: NextRequest) {
             if (metaInfo && metaInfo.folders) {
               return Object.entries(metaInfo.folders)
                 .filter(([folderName, info]: [string, any]) => {
-                  const matchFolder = folderName.toLowerCase().includes(query.toLowerCase());
-                  const matchTitle = info.title.toLowerCase().includes(query.toLowerCase());
+                  const matchFolder = folderName
+                    .toLowerCase()
+                    .includes(query.toLowerCase());
+                  const matchTitle = info.title
+                    .toLowerCase()
+                    .includes(query.toLowerCase());
                   return matchFolder || matchTitle;
                 })
                 .map(([folderName, info]: [string, any]) => ({
@@ -247,31 +199,65 @@ export async function GET(request: NextRequest) {
     })
   );
 
+  // TVBox 桥接源：桥接一次聚合请求跑完全部站点，这里只做收集。
+  // 桥接不可达时静默降级为空结果。
+  const bridgeSites = privateOnly
+    ? []
+    : await resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
+        (error) => {
+          console.warn('[Search] 获取 TVBox 桥接站点失败:', error);
+          return [];
+        }
+      );
+
+  const bridgePromise: Promise<any[]> =
+    bridgeSites.length > 0
+      ? (async () => {
+          const collected: any[] = [];
+          await runTVBoxBridgeSearch({
+            sites: bridgeSites,
+            keyword: query,
+            onSource: ({ results }) => {
+              collected.push(...results);
+            },
+          });
+          return collected;
+        })()
+      : Promise.resolve([]);
+
   try {
     const allResults = await Promise.all([
       openlistPromise,
-      ...embyPromises,
       ...searchPromises,
       ...scriptPromises,
+      bridgePromise,
     ]);
 
-    // 分离结果：第一个是 openlist，接下来是 emby 结果，最后是 api 结果
+    // 分离结果：第一个是 openlist，后面依次是 api / 脚本 / tvbox 结果
     // 添加安全检查，确保即使某个结果处理出错也不影响其他结果
     const openlistResults = Array.isArray(allResults[0]) ? allResults[0] : [];
-    const embyResultsArray = allResults.slice(1, 1 + embyPromises.length);
-    const apiResults = allResults.slice(1 + embyPromises.length, 1 + embyPromises.length + searchPromises.length);
-    const scriptResults = allResults.slice(1 + embyPromises.length + searchPromises.length);
+    const apiResults = allResults.slice(1, 1 + searchPromises.length);
+    const scriptStart = 1 + searchPromises.length;
+    const scriptResults = allResults.slice(
+      scriptStart,
+      scriptStart + scriptPromises.length
+    );
+    const bridgeResults = allResults.slice(scriptStart + scriptPromises.length);
 
-    // 合并所有 Emby 结果，添加安全检查
-    const embyResults = embyResultsArray.filter(Array.isArray).flat();
     const apiResultsFlat = apiResults.filter(Array.isArray).flat();
     const scriptResultsFlat = scriptResults.filter(Array.isArray).flat();
+    const bridgeResultsFlat = bridgeResults.filter(Array.isArray).flat();
 
-    let flattenedResults = [...openlistResults, ...embyResults, ...apiResultsFlat, ...scriptResultsFlat];
+    let flattenedResults = [
+      ...openlistResults,
+      ...apiResultsFlat,
+      ...scriptResultsFlat,
+      ...bridgeResultsFlat,
+    ];
 
     flattenedResults = flattenedResults.map((result) => ({
       ...result,
-      weight: result.weight ?? (weightMap.get(result.source) ?? 0),
+      weight: result.weight ?? weightMap.get(result.source) ?? 0,
     }));
 
     if (!config.SiteConfig.DisableYellowFilter) {
