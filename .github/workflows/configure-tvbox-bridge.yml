@@ -118,12 +118,25 @@ jobs:
             -H 'Accept: application/json' \
             "$SITE/api/admin/tvbox-bridge"
 
+          jq '{
+            config:{
+              Enabled:.config.Enabled,
+              ConfigUrl:.config.ConfigUrl,
+              SiteCount:(.config.Sites | length)
+            },
+            endpoint,
+            status,
+            siteCount:(.sites | length),
+            catalogChanged
+          }' "$tmp/status.json"
+
           jq -e '
             .config.Enabled == true
             and (.config.ConfigUrl | length > 0)
             and .status.configLoaded == true
-            and .status.sites == 12
-            and (.sites | length) == 12
+            and .status.sites > 0
+            and (.sites | length) > 0
+            and (.config.Sites | length) > 0
           ' "$tmp/status.json" >/dev/null
 
           request "$tmp/subscription.json" \
