@@ -3,6 +3,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getAuthInfoFromCookie } from '@/lib/auth';
+import { isCloudflareEnvironment } from '@/lib/bangumi.server';
 import { getAvailableApiSites, getConfig } from '@/lib/config';
 import { searchFromApi } from '@/lib/downstream';
 import { hasFeaturePermission } from '@/lib/permissions';
@@ -58,8 +59,13 @@ export async function GET(request: NextRequest) {
     weightMap.set(source.key, source.weight ?? 0);
   });
 
+  // 权重也要覆盖 TVBox 桥接源，否则排序时会统一落到 0。
+  config.TVBoxBridgeConfig?.Sites?.forEach((source) => {
+    weightMap.set(`tvbox:${source.key}`, source.weight ?? 0);
+  });
+
   // 按权重降序排序 apiSites
-  const sortedApiSites = [...apiSites].sort((a, b) => {
+  let sortedApiSites = [...apiSites].sort((a, b) => {
     const weightA = weightMap.get(a.key) ?? 0;
     const weightB = weightMap.get(b.key) ?? 0;
     return weightB - weightA;
@@ -114,6 +120,18 @@ export async function GET(request: NextRequest) {
               return [];
             }
           );
+
+      // Cloudflare 免费 Worker 每轮最多 50 个子请求。普通源已接近上限时，
+      // 给桥接聚合请求预留 1 个名额；按权重从低到高让位，保证 TVBox 能参与。
+      if (isCloudflareEnvironment() && bridgeSites.length > 0) {
+        const apiBudget = Math.max(
+          0,
+          49 - 1 - enabledScripts.length - (hasOpenList ? 1 : 0)
+        );
+        if (sortedApiSites.length > apiBudget) {
+          sortedApiSites = sortedApiSites.slice(0, apiBudget);
+        }
+      }
 
       const totalSourceCount =
         sortedApiSites.length +
