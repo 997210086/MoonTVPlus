@@ -169,19 +169,6 @@ export async function GET(request: NextRequest) {
       })
     : Promise.resolve([]);
 
-  // 添加超时控制和错误处理，避免慢接口拖累整体响应
-  const searchPromises = apiSites.map((site) =>
-    Promise.race([
-      searchFromApi(site, query),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`${site.name} timeout`)), 20000)
-      ),
-    ]).catch((err) => {
-      console.warn(`搜索失败 ${site.name}:`, err.message);
-      return []; // 返回空数组而不是抛出错误
-    })
-  );
-
   const scriptPromises = scriptSummaries.map((script) =>
     Promise.race([
       (async () => {
@@ -246,11 +233,28 @@ export async function GET(request: NextRequest) {
       : Promise.resolve([]);
 
   try {
+    // 普通搜索没有流式接口的“先返回、再释放子请求”时序优势。
+    // 桥接聚合必须先占住唯一预留名额，避免普通源先跑满 50 个子请求。
+    const tvboxResults = await bridgePromise;
+
+    // 添加超时控制和错误处理，避免慢接口拖累整体响应
+    const searchPromises = apiSites.map((site) =>
+      Promise.race([
+        searchFromApi(site, query),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`${site.name} timeout`)), 20000)
+        ),
+      ]).catch((err) => {
+        console.warn(`搜索失败 ${site.name}:`, err.message);
+        return []; // 返回空数组而不是抛出错误
+      })
+    );
+
     const allResults = await Promise.all([
       openlistPromise,
       ...searchPromises,
       ...scriptPromises,
-      bridgePromise,
+      Promise.resolve(tvboxResults),
     ]);
 
     // 分离结果：第一个是 openlist，后面依次是 api / 脚本 / tvbox 结果
