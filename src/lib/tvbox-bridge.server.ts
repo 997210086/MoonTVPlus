@@ -776,6 +776,40 @@ export async function runTVBoxBridgeSearch(input: {
     return;
   }
 
+  // Cloudflare Workers 对桥接聚合 SSE 的响应体读取不稳定，可能只回调空结果。
+  // 单站 /api/search 已验证可用，因此这里按站点限流直连，避免依赖 SSE。
+  if (isCloudflareEnvironment()) {
+    let next = 0;
+    const worker = async () => {
+      while (next < sites.length) {
+        const site = sites[next++];
+        try {
+          const page = await searchTVBoxBridgeSite(
+            endpoint,
+            site.siteKey,
+            keyword,
+            1,
+            signal || AbortSignal.timeout(20000)
+          );
+          report(
+            site,
+            normalizeTVBoxBridgeSearchResults({ site, list: page.list })
+          );
+        } catch (error) {
+          report(
+            site,
+            [],
+            error instanceof Error ? error.message : '桥接搜索失败'
+          );
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(4, sites.length) }, () => worker())
+    );
+    return;
+  }
+
   const bySiteKey = new Map(sites.map((site) => [site.siteKey, site]));
 
   try {
