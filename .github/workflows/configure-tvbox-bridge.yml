@@ -288,8 +288,17 @@ jobs:
                   | length
                 ),
                 sourceErrors:(
-                  map(select(.type == "source_error"))
+                  map(
+                    select(.type == "source_error")
+                    | {source, sourceName, error}
+                  )
                   | length
+                ),
+                sourceErrorDetails:(
+                  map(
+                    select(.type == "source_error")
+                    | {source, sourceName, error}
+                  )
                 ),
                 tvboxResultCount:(
                   [
