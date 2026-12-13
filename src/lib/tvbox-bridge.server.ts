@@ -651,6 +651,8 @@ function isSearchableSite(site: TVBoxBridgeSite) {
  *
  * 权限判定与 getAvailableApiSites 完全一致：用户自己的 enabledApis 非空时
  * 绝对优先（此时不看 tags），否则按 tags 并集，都没有则全部放开。
+ * 站长和管理员始终放行：桥接站点会随订阅动态新增，不能因为旧的
+ * enabledApis 快照没有新 key 而把管理员自己锁在外面。
  * 站点级开关（TVBoxBridgeConfig.Sites[].enabled）与本地文件屏蔽名单在这里生效。
  * 普通入口排除特殊源，/under 入口仅保留特殊源。
  *
@@ -701,7 +703,14 @@ export async function resolveTVBoxBridgeSites(
   if (user && storageType !== 'localstorage') {
     try {
       const userInfoV2 = await db.getUserInfoV2(user);
-      if (userInfoV2?.enabledApis && userInfoV2.enabledApis.length > 0) {
+      const isPrivileged =
+        userInfoV2?.role === 'owner' || userInfoV2?.role === 'admin';
+      if (isPrivileged) {
+        allowedKeys = null;
+      } else if (
+        userInfoV2?.enabledApis &&
+        userInfoV2.enabledApis.length > 0
+      ) {
         allowedKeys = new Set(userInfoV2.enabledApis);
       } else if (
         userInfoV2?.tags &&

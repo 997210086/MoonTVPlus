@@ -146,14 +146,58 @@ jobs:
           jq -e '(.sites | type) == "array" and (.sites | length) > 0' \
             "$tmp/subscription.json" >/dev/null
 
+          request "$tmp/bridge-subscription.json" \
+            -H 'Accept: application/json' \
+            "$SITE/api/tvbox/subscribe?token=$TVBOX_SUBSCRIBE_TOKEN&source=bridge"
+
+          jq -e '
+            (.sites | type) == "array"
+            and (.sites | length) == 12
+            and ([.sites[].key | startswith("tvbox:")] | any) == false
+          ' "$tmp/bridge-subscription.json" >/dev/null
+
+          request "$tmp/multi-subscription.json" \
+            -H 'Accept: application/json' \
+            "$SITE/api/tvbox/subscribe?token=$TVBOX_SUBSCRIBE_TOKEN&includeTVBox=true"
+
+          jq -e '
+            (.urls | type) == "array"
+            and (.urls | length) == 2
+            and ([.urls[].name] | index("TVBox 桥接")) != null
+          ' "$tmp/multi-subscription.json" >/dev/null
+
+          owner_search="$(jq -rn --arg u "$OWNER_USERNAME" '$u | @uri')"
+          request "$tmp/users.json" \
+            -b "$tmp/cookies.txt" \
+            -H 'Accept: application/json' \
+            "$SITE/api/admin/users?page=1&limit=100&search=$owner_search"
+
+          jq -e --arg owner "$OWNER_USERNAME" '
+            (.users | type) == "array"
+            and ([.users[] | select(.username == $owner)] | length) == 1
+          ' "$tmp/users.json" >/dev/null
+
+          jq --arg owner "$OWNER_USERNAME" '
+            .users[]
+            | select(.username == $owner)
+            | {
+                username,
+                role,
+                enabledApis:(.enabledApis // [] | length),
+                enabledTvboxApis:
+                  ([.enabledApis[]? | select(startswith("tvbox:"))] | length)
+              }
+          ' "$tmp/users.json" > "$tmp/owner-permissions.json"
+
           search_url="$(
             jq -rn --arg q "$SEARCH_KEYWORD" \
-              '"\($ENV.SITE)/api/search?q=\($q | @uri)"'
+              '"\($ENV.SITE)/api/search?q=\($q | @uri)&_cb=\(now * 1000000 | floor)"'
           )"
 
           request "$tmp/search.json" \
             -b "$tmp/cookies.txt" \
             -H 'Accept: application/json' \
+            -H 'Cache-Control: no-cache' \
             "$search_url"
 
           jq -e '(.results | type) == "array"' "$tmp/search.json" >/dev/null
@@ -184,6 +228,9 @@ jobs:
             --argjson status "$(jq '.status' "$tmp/status.json")" \
             --argjson sites "$(cat "$tmp/sites.json")" \
             --argjson subscriptionSites "$(jq '.sites | length' "$tmp/subscription.json")" \
+            --argjson bridgeSubscriptionSites "$(jq '.sites | length' "$tmp/bridge-subscription.json")" \
+            --argjson multiSubscriptionUrls "$(jq '.urls | length' "$tmp/multi-subscription.json")" \
+            --argjson ownerPermissions "$(cat "$tmp/owner-permissions.json")" \
             --arg searchKeyword "$SEARCH_KEYWORD" \
             --argjson searchResults "$result_count" \
             --argjson tvboxResults "$tvbox_count" \
@@ -191,6 +238,9 @@ jobs:
               bridge:$status,
               configuredSites:$sites,
               subscriptionSites:$subscriptionSites,
+              bridgeSubscriptionSites:$bridgeSubscriptionSites,
+              multiSubscriptionUrls:$multiSubscriptionUrls,
+              ownerPermissions:$ownerPermissions,
               search:{
                 keyword:$searchKeyword,
                 total:$searchResults,
@@ -209,5 +259,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$tvbox_count" -eq 0 ]; then
-            echo "::warning::TVBox sites loaded, but this search returned no TVBox results."
+            echo "::error::TVBox sites loaded, but this search returned no TVBox results."
+            exit 1
           fi
