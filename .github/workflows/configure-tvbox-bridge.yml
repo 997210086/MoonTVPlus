@@ -230,13 +230,14 @@ jobs:
             --data-binary "$aggregate_payload" \
             "$TVBOX_BRIDGE_URL/api/search/aggregate?token=$TVBOX_BRIDGE_TOKEN"
 
-          grep '^data:' "$tmp/bridge-aggregate.sse" > "$tmp/bridge-aggregate-data.txt" || true
-          jq -sc '
-            map(
-              sub("^data:\\s*"; "")
-              | fromjson?
-              | select(. != null)
-            )
+          jq -Rsc '
+            split("\n")
+            | map(
+                select(startswith("data:"))
+                | sub("^data:\\s*"; "")
+                | fromjson?
+                | select(. != null)
+              )
             | {
                 eventCount:length,
                 events:map(.event),
@@ -253,7 +254,7 @@ jobs:
                   | .[0] // null
                 )
               }
-          ' "$tmp/bridge-aggregate-data.txt" > "$tmp/bridge-aggregate-summary.json"
+          ' "$tmp/bridge-aggregate.sse" > "$tmp/bridge-aggregate-summary.json"
 
           cat "$tmp/bridge-aggregate-summary.json"
 
