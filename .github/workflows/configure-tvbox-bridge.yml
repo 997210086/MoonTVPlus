@@ -189,6 +189,74 @@ jobs:
               }
           ' "$tmp/users.json" > "$tmp/owner-permissions.json"
 
+          request "$tmp/tvbox-sources.json" \
+            -b "$tmp/cookies.txt" \
+            -H 'Accept: application/json' \
+            -H 'Cache-Control: no-cache' \
+            "$SITE/api/source-search/sources?type=tvbox&_cb=$(date +%s%N)"
+
+          jq '{
+            count:(.sources | length),
+            keys:[.sources[].key]
+          }' "$tmp/tvbox-sources.json"
+
+          first_tvbox_source="$(
+            jq -r '.sources[0].key // empty' "$tmp/tvbox-sources.json"
+          )"
+          echo 'null' > "$tmp/tvbox-single-search.json"
+          if [ -n "$first_tvbox_source" ]; then
+            single_source="$(jq -rn --arg v "$first_tvbox_source" '$v | @uri')"
+            request "$tmp/tvbox-single-search.json" \
+              -b "$tmp/cookies.txt" \
+              -H 'Accept: application/json' \
+              -H 'Cache-Control: no-cache' \
+              "$SITE/api/source-search/search?source=$single_source&keyword=$(jq -rn --arg v "$SEARCH_KEYWORD" '$v | @uri')&page=1&_cb=$(date +%s%N)"
+
+            jq '{
+              source:.source,
+              total:(.total // 0),
+              resultCount:(.results // [] | length),
+              firstTitle:(.results[0].title // null)
+            }' "$tmp/tvbox-single-search.json"
+          fi
+
+          aggregate_payload="$(
+            jq -n --arg wd "$SEARCH_KEYWORD" '{wd:$wd}'
+          )"
+          request "$tmp/bridge-aggregate.sse" \
+            -H 'Accept: text/event-stream' \
+            -H 'Content-Type: application/json' \
+            -H 'Cache-Control: no-cache' \
+            --data-binary "$aggregate_payload" \
+            "$TVBOX_BRIDGE_URL/api/search/aggregate?token=$TVBOX_BRIDGE_TOKEN"
+
+          grep '^data:' "$tmp/bridge-aggregate.sse" > "$tmp/bridge-aggregate-data.txt" || true
+          jq -sc '
+            map(
+              sub("^data:\\s*"; "")
+              | fromjson?
+              | select(. != null)
+            )
+            | {
+                eventCount:length,
+                events:map(.event),
+                sourceEvents:(
+                  map(select(.event == "source"))
+                  | map({
+                      key:(.site.key // null),
+                      count:(.list // [] | length),
+                      error:(.error // null)
+                    })
+                ),
+                done:(
+                  map(select(.event == "done"))
+                  | .[0] // null
+                )
+              }
+          ' "$tmp/bridge-aggregate-data.txt" > "$tmp/bridge-aggregate-summary.json"
+
+          cat "$tmp/bridge-aggregate-summary.json"
+
           search_url="$(
             jq -rn --arg q "$SEARCH_KEYWORD" \
               '"\($ENV.SITE)/api/search?q=\($q | @uri)&_cb=\(now * 1000000 | floor)"'
@@ -231,6 +299,9 @@ jobs:
             --argjson bridgeSubscriptionSites "$(jq '.sites | length' "$tmp/bridge-subscription.json")" \
             --argjson multiSubscriptionUrls "$(jq '.urls | length' "$tmp/multi-subscription.json")" \
             --argjson ownerPermissions "$(cat "$tmp/owner-permissions.json")" \
+            --argjson visibleTvboxSources "$(jq '.sources | length' "$tmp/tvbox-sources.json")" \
+            --argjson singleSearch "$(cat "$tmp/tvbox-single-search.json")" \
+            --argjson bridgeAggregate "$(cat "$tmp/bridge-aggregate-summary.json")" \
             --arg searchKeyword "$SEARCH_KEYWORD" \
             --argjson searchResults "$result_count" \
             --argjson tvboxResults "$tvbox_count" \
@@ -241,6 +312,13 @@ jobs:
               bridgeSubscriptionSites:$bridgeSubscriptionSites,
               multiSubscriptionUrls:$multiSubscriptionUrls,
               ownerPermissions:$ownerPermissions,
+              visibleTvboxSources:$visibleTvboxSources,
+              singleSearch:{
+                total:($singleSearch.total // 0),
+                resultCount:($singleSearch.results // [] | length),
+                firstTitle:($singleSearch.results[0].title // null)
+              },
+              bridgeAggregate:$bridgeAggregate,
               search:{
                 keyword:$searchKeyword,
                 total:$searchResults,
@@ -249,6 +327,12 @@ jobs:
             }' > "$tmp/summary.json"
 
           cat "$tmp/summary.json"
+
+          jq -e '.ownerPermissions.role == "owner"' "$tmp/summary.json" >/dev/null
+          jq -e '.visibleTvboxSources > 0' "$tmp/summary.json" >/dev/null
+          jq -e '.singleSearch.resultCount > 0' "$tmp/summary.json" >/dev/null
+          jq -e '[.bridgeAggregate.sourceEvents[] | select(.count > 0)] | length > 0' \
+            "$tmp/summary.json" >/dev/null
 
           {
             echo '## TVBox bridge configured'
