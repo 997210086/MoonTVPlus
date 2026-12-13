@@ -77,6 +77,34 @@ export async function GET(request: NextRequest) {
     config.OpenListConfig?.Password
   );
 
+  const scriptSummaries = privateOnly ? [] : await listEnabledSourceScripts();
+
+  // TVBox 桥接源：桥接一次聚合请求跑完全部站点，这里只做收集。
+  // 桥接不可达时静默降级为空结果。
+  const bridgeSites = privateOnly
+    ? []
+    : await resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
+        (error) => {
+          console.warn('[Search] 获取 TVBox 桥接站点失败:', error);
+          return [];
+        }
+      );
+
+  // Cloudflare 免费 Worker 每轮最多 50 个子请求。解析桥接站点已用 1 个，
+  // 聚合搜索还需 1 个；先按权重截断普通源，避免搜索启动后才释放名额。
+  if (isCloudflareEnvironment() && bridgeSites.length > 0) {
+    const apiBudget = Math.max(
+      0,
+      50 - 2 - scriptSummaries.length - (hasOpenList ? 1 : 0)
+    );
+    if (apiSites.length > apiBudget) {
+      apiSites.sort(
+        (a, b) => (weightMap.get(b.key) ?? 0) - (weightMap.get(a.key) ?? 0)
+      );
+      apiSites.splice(apiBudget);
+    }
+  }
+
   // 搜索 OpenList（如果配置了）- 异步带超时
   const openlistPromise = hasOpenList
     ? Promise.race([
@@ -154,7 +182,6 @@ export async function GET(request: NextRequest) {
     })
   );
 
-  const scriptSummaries = privateOnly ? [] : await listEnabledSourceScripts();
   const scriptPromises = scriptSummaries.map((script) =>
     Promise.race([
       (async () => {
@@ -202,30 +229,6 @@ export async function GET(request: NextRequest) {
       return [];
     })
   );
-
-  // TVBox 桥接源：桥接一次聚合请求跑完全部站点，这里只做收集。
-  // 桥接不可达时静默降级为空结果。
-  const bridgeSites = privateOnly
-    ? []
-    : await resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
-        (error) => {
-          console.warn('[Search] 获取 TVBox 桥接站点失败:', error);
-          return [];
-        }
-      );
-
-  // Cloudflare 免费 Worker 每轮最多 50 个子请求。普通源已接近上限时，
-  // 给桥接聚合请求预留 1 个名额；按权重从低到高让位，保证 TVBox 能参与。
-  if (isCloudflareEnvironment() && bridgeSites.length > 0) {
-    const reserved = privateOnly ? 0 : 1;
-    const apiBudget = Math.max(0, 49 - reserved - scriptSummaries.length);
-    if (apiSites.length > apiBudget) {
-      apiSites.sort(
-        (a, b) => (weightMap.get(b.key) ?? 0) - (weightMap.get(a.key) ?? 0)
-      );
-      apiSites.splice(apiBudget);
-    }
-  }
 
   const bridgePromise: Promise<any[]> =
     bridgeSites.length > 0
