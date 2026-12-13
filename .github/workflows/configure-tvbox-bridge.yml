@@ -41,6 +41,22 @@ jobs:
             fi
           done
 
+          request() {
+            local output="$1"
+            shift
+            local status
+            status="$(curl -sS --max-time 120 -o "$output" -w '%{http_code}' "$@")" || {
+              echo "::error::Request failed before receiving a response: $(basename "$output")"
+              return 1
+            }
+            echo "request $(basename "$output"): HTTP $status"
+            if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
+              echo "::error::Request $(basename "$output") returned HTTP $status"
+              jq -c '{error,details,message}' "$output" 2>/dev/null || head -c 2000 "$output"
+              return 1
+            fi
+          }
+
           login_payload="$(
             jq -n \
               --arg username "$OWNER_USERNAME" \
@@ -48,9 +64,8 @@ jobs:
               '{username:$username,password:$password}'
           )"
 
-          curl -fsS --max-time 30 \
+          request "$tmp/login.json" \
             -c "$tmp/cookies.txt" \
-            -o "$tmp/login.json" \
             -H 'Content-Type: application/json' \
             --data-binary "$login_payload" \
             "$SITE/api/login"
@@ -58,7 +73,7 @@ jobs:
           jq -e '.ok == true' "$tmp/login.json" >/dev/null
 
           site() {
-            curl -fsS --max-time 120 \
+            curl -sS --max-time 120 \
               -b "$tmp/cookies.txt" \
               -H 'Accept: application/json' \
               "$@"
@@ -76,9 +91,10 @@ jobs:
               }'
           )"
 
-          site \
-            -o "$tmp/save.json" \
+          request "$tmp/save.json" \
+            -b "$tmp/cookies.txt" \
             -H 'Content-Type: application/json' \
+            -H 'Accept: application/json' \
             --data-binary "$save_payload" \
             "$SITE/api/admin/tvbox-bridge"
 
@@ -88,15 +104,19 @@ jobs:
             jq -n --arg url "$CONFIG_URL" '{action:"load-config",url:$url}'
           )"
 
-          site \
-            -o "$tmp/load.json" \
+          request "$tmp/load.json" \
+            -b "$tmp/cookies.txt" \
             -H 'Content-Type: application/json' \
+            -H 'Accept: application/json' \
             --data-binary "$load_payload" \
             "$SITE/api/admin/tvbox-bridge"
 
           jq -e '.success == true and .result.kind == "config"' "$tmp/load.json" >/dev/null
 
-          site -o "$tmp/status.json" "$SITE/api/admin/tvbox-bridge"
+          request "$tmp/status.json" \
+            -b "$tmp/cookies.txt" \
+            -H 'Accept: application/json' \
+            "$SITE/api/admin/tvbox-bridge"
 
           jq -e '
             .config.Enabled == true
@@ -106,7 +126,8 @@ jobs:
             and (.sites | length) == 12
           ' "$tmp/status.json" >/dev/null
 
-          site -o "$tmp/subscription.json" \
+          request "$tmp/subscription.json" \
+            -H 'Accept: application/json' \
             "$SITE/api/tvbox/subscribe?token=$TVBOX_SUBSCRIBE_TOKEN"
 
           jq -e '(.sites | type) == "array" and (.sites | length) > 0' \
@@ -117,7 +138,10 @@ jobs:
               '"\($ENV.SITE)/api/search?q=\($q | @uri)"'
           )"
 
-          site -o "$tmp/search.json" "$search_url"
+          request "$tmp/search.json" \
+            -b "$tmp/cookies.txt" \
+            -H 'Accept: application/json' \
+            "$search_url"
 
           jq -e '(.results | type) == "array"' "$tmp/search.json" >/dev/null
 
@@ -127,7 +151,10 @@ jobs:
               "$tmp/search.json"
           )"
 
-          site -o "$tmp/config.json" "$SITE/api/admin/config"
+          request "$tmp/config.json" \
+            -b "$tmp/cookies.txt" \
+            -H 'Accept: application/json' \
+            "$SITE/api/admin/config"
 
           jq -r '
             .Config.TVBoxBridgeConfig.Sites
